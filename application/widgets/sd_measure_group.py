@@ -5,6 +5,7 @@ from PyQt5.QtCore import QThread, pyqtSignal
 
 from api import EspAdc
 from application.mixins.log_mixin import LogMixin
+from application.recording_names import recording_filename
 from store.state import State
 
 
@@ -14,14 +15,11 @@ logger = logging.getLogger(__name__)
 class StartThread(QThread):
     log = pyqtSignal(dict)
 
-    def __init__(self, file: str, parent):
-        self.file = file
-        super().__init__(parent)
-
     def run(self):
         try:
             with EspAdc(host=State.host, port=State.port, adapter=State.adapter) as daq:
-                response = daq.start_record(self.file)
+                local_time = daq.get_rtc_time().astimezone()
+                response = daq.start_record(recording_filename(local_time))
                 log_type = "error" if "Error" in response else "info"
                 self.log.emit({"type": log_type, "msg": response})
         except Exception as e:
@@ -91,6 +89,7 @@ class SdMeasureGroup(QtWidgets.QGroupBox, LogMixin):
         hlayout_buttons_sd = QtWidgets.QHBoxLayout()
 
         self.btn_start = QtWidgets.QPushButton("Start", self)
+        self.btn_start.setToolTip("Имя файла содержит время RTC в часовом поясе компьютера и смещение от UTC")
         self.btn_start.clicked.connect(self.start_measure)
 
         self.btn_stop = QtWidgets.QPushButton("Stop", self)
@@ -118,10 +117,7 @@ class SdMeasureGroup(QtWidgets.QGroupBox, LogMixin):
         self.setLayout(layout)
 
     def start_measure(self):
-        self.thread_start = StartThread(
-            parent=self,
-            file="",
-        )
+        self.thread_start = StartThread(self)
         self.thread_start.finished.connect(lambda: self.btn_start.setEnabled(True))
         self.thread_start.log.connect(self.set_log)
         self.thread_start.start()

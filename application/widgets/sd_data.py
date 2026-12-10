@@ -9,6 +9,7 @@ from PyQt5.QtCore import QLocale, QThread, Qt, pyqtSignal, pyqtSlot
 from api import EspAdc
 from api.exceptions import DownloadCancelled
 from application.mixins.log_mixin import LogMixin
+from application.recording_names import recording_sort_key
 from store.state import State
 
 logger = logging.getLogger(__name__)
@@ -123,7 +124,7 @@ class SdData(QtWidgets.QWidget, LogMixin):
         self.file_filter = QtWidgets.QLineEdit(self)
         self.file_filter.setPlaceholderText("Фильтр по имени файла")
         self.file_filter.setClearButtonEnabled(True)
-        self.file_filter.setToolTip("Файлы отсортированы по имени: самые свежие сверху")
+        self.file_filter.setToolTip("Записи отсортированы по времени: самые свежие сверху")
         self.file_filter.textChanged.connect(self.filter_files)
 
         hlayout_buttons.addWidget(self.btn_get_files)
@@ -186,14 +187,12 @@ class SdData(QtWidgets.QWidget, LogMixin):
                 child.widget().deleteLater()
 
         skip_prefixes = ("SYSTEM~", "FSEVE~", "SPOTL~", "TRASH~")
-        # Device filenames contain YYYYMMDD_HHMMSS, so descending name order
-        # puts recent recordings first without changing the firmware/API.
         entries = []
         for info in files:
             name, size = (info.get("name"), info.get("size")) if isinstance(info, dict) else (info, None)
             if isinstance(name, str):
                 entries.append((name, size))
-        entries.sort(key=lambda entry: entry[0].casefold(), reverse=True)
+        entries.sort(key=lambda entry: recording_sort_key(entry[0]), reverse=True)
         for i, (file, size) in enumerate(entries):
             if (
                 not file

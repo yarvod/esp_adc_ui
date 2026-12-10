@@ -1,13 +1,17 @@
 import os
 import time
 import unittest
-from unittest.mock import patch
+from datetime import datetime, timedelta, timezone
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5 import QtCore, QtWidgets
 
+from api import EspAdc, routes
+from application.recording_names import recording_filename
 from application.widgets.sd_data import GetFilesThread, SdData, sd_connection
+from application.widgets.sd_measure_group import SdMeasureGroup
 
 
 class SdDataUiTests(unittest.TestCase):
@@ -38,6 +42,37 @@ class SdDataUiTests(unittest.TestCase):
         self.widget.set_files_list(files)
         self.assertEqual(self.visible_names(), [item["name"] for item in reversed(files)])
         self.assertEqual(files, original)
+
+    def test_new_and_legacy_names_are_sorted_by_utc_across_timezones(self):
+        earliest = "20261211_000000.000_UTCp0930.txt"
+        middle = "data_20261210_160000_000.txt"
+        latest = "20261210_123000.050_UTCm0330.txt"
+        self.widget.set_files_list([earliest, latest, middle])
+        self.assertEqual(self.visible_names(), [latest, middle, earliest])
+
+    def test_start_passes_a_local_timestamp_and_explicit_offset_to_the_device(self):
+        widget = SdMeasureGroup(None)
+        self.addCleanup(widget.deleteLater)
+        device = EspAdc()
+        device.adapter = Mock()
+        filename = "20261210_180000.123_UTCp0300.txt"
+        device.adapter.request.return_value = {"filename": filename}
+        rtc = Mock()
+        rtc.astimezone.return_value = datetime(2026, 12, 10, 18, 0, 0, 123000, tzinfo=timezone(timedelta(hours=3)))
+        with patch("application.widgets.sd_measure_group.EspAdc", return_value=device), patch.object(
+            device, "get_rtc_time", return_value=rtc
+        ) as read_rtc:
+            widget.btn_start.click()
+            self.assertTrue(widget.thread_start.wait(2000))
+            self.app.processEvents()
+        self.assertTrue(widget.btn_start.isEnabled())
+        read_rtc.assert_called_once_with()
+        rtc.astimezone.assert_called_once_with()
+        device.adapter.request.assert_called_once_with("POST", routes.START, {"filename": filename})
+
+    def test_recording_name_supports_negative_offsets_with_minutes(self):
+        local_time = datetime(2026, 12, 10, 12, tzinfo=timezone(timedelta(minutes=-210)))
+        self.assertEqual(recording_filename(local_time), "20261210_120000.000_UTCm0330.txt")
 
     def test_filter_is_case_insensitive_local_and_preserved_on_refresh(self):
         self.widget.set_files_list(["data_20261012_120000.txt", "DATA_20261011_090000.TXT", "notes.txt"])
