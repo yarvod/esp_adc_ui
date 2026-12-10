@@ -4,7 +4,7 @@ from PyQt5 import QtCore, QtWidgets
 
 from api import EspAdc
 from api.constants import GAINS
-from store.state import State
+from store.state import State, setting_value
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +93,17 @@ class AcquisitionGroup(QtWidgets.QWidget):
 
     def values(self):
         return {**{key: field.value() for key, field in self.fields.items()}, "gain": self.gain.currentIndex()}
+
+    def restore_preferences(self, settings):
+        for name, field in self.fields.items():
+            field.setValue(setting_value(settings, f"Acquisition/{name}", field.value()))
+        gain = setting_value(settings, "Acquisition/gain", self.gain.currentIndex())
+        if 0 <= gain < self.gain.count():
+            self.gain.setCurrentIndex(gain)
+
+    def save_preferences(self, settings):
+        for name, value in self.values().items():
+            settings.setValue(f"Acquisition/{name}", value)
 
     def update_summary(self):
         if not hasattr(self, "summary"):

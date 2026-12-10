@@ -5,7 +5,7 @@ import math
 import re
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -79,11 +79,19 @@ class ThermostatSession:
     def __init__(self, config, stop_event=None):
         self.config = config
         self.stop_event = stop_event if stop_event is not None else threading.Event()
+        self._temperature_lock = threading.Lock()
+        self._temperature_config = config
         self.connection = None
-        self.heating = False
+        self.heater_target = 0.0
         self.configured = False
         self.pending = b""
         self.stats = {name: RunningStats() for name in ("T", "B", "delta")}
+
+    def set_temperatures(self, *, heat_on, heat_off, target):
+        config = replace(self.config, heat_on=heat_on, heat_off=heat_off, target=target)
+        with self._temperature_lock:
+            self._temperature_config = config
+        return config
 
     def _write(self, command):
         payload = (command + "\n").encode("ascii")
@@ -118,7 +126,8 @@ class ThermostatSession:
                 on_log(f"Ошибка закрытия порта: {exc}")
             self.connection = None
             self.pending = b""
-            self.heating = self.configured = False
+            self.heater_target = 0.0
+            self.configured = False
 
     def _connect(self, on_status, on_log):
         if self.config.port:
@@ -161,13 +170,17 @@ class ThermostatSession:
 
     def _sample(self, reading, writer, stream, started, on_sample):
         t, b = reading
-        if self.config.control_heater:
-            if t >= self.config.heat_off and self.heating:
-                self._write("M104 S0")
-                self.heating = False
-            elif t <= self.config.heat_on and not self.heating:
-                self._write(f"M104 S{self.config.target:g}")
-                self.heating = True
+        with self._temperature_lock:
+            config = self._temperature_config
+        if config.control_heater and not self.stop_event.is_set():
+            target = self.heater_target
+            if t >= config.heat_off:
+                target = 0.0
+            elif t <= config.heat_on or target:
+                target = config.target
+            if target != self.heater_target:
+                self._write(f"M104 S{target:g}")
+                self.heater_target = target
         elapsed = time.monotonic() - started
         try:
             writer.writerow((datetime.now().isoformat(), f"{t:.3f}", f"{b:.3f}"))
@@ -182,7 +195,8 @@ class ThermostatSession:
                 "elapsed": elapsed,
                 "T": t,
                 "B": b,
-                "heating": self.heating,
+                "heating": self.heater_target > 0,
+                "temperature_config": config,
                 "count": self.stats["T"].count,
                 "stats": {name: stat.snapshot() for name, stat in self.stats.items()},
             }

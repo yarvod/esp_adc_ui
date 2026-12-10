@@ -2,10 +2,9 @@ from functools import partial
 import logging
 import os
 import threading
-from typing import List
 
 from PyQt5 import QtWidgets
-from PyQt5.QtCore import QThread, Qt, pyqtSignal
+from PyQt5.QtCore import QLocale, QThread, Qt, pyqtSignal, pyqtSlot
 
 from api import EspAdc
 from api.exceptions import DownloadCancelled
@@ -13,6 +12,20 @@ from application.mixins.log_mixin import LogMixin
 from store.state import State
 
 logger = logging.getLogger(__name__)
+
+
+def format_file_size(size):
+    try:
+        size = int(size)
+    except (TypeError, ValueError, OverflowError):
+        return "—"
+    if not 0 <= size <= 2**63 - 1:
+        return "—"
+    return QLocale().formattedDataSize(size, 2, QLocale.DataSizeTraditionalFormat)
+
+
+def sd_connection():
+    return {"host": State.host, "port": str(State.port), "adapter": State.adapter}
 
 
 class DeleteThread(QThread):
@@ -75,16 +88,16 @@ class GetFilesThread(QThread):
 
     def __init__(self, parent):
         super().__init__(parent)
+        self.connection = sd_connection()
 
     def run(self):
         try:
-            with EspAdc(host=State.host, port=State.port, adapter=State.adapter) as daq:
-                response = daq.get_files()
-                log_type = "error" if "Error" in response else "info"
-                self.log.emit({"type": log_type, "msg": response})
-                self.files.emit(response)
+            with EspAdc(**self.connection) as daq:
+                files = daq.get_files()
+                self.files.emit(files)
+                self.log.emit({"type": "info", "msg": f"Список файлов SD-карты получен ({len(files)})"})
         except Exception as e:
-            self.log.emit({"type": "error", "msg": str(e)})
+            self.log.emit({"type": "error", "msg": f"Не удалось получить список файлов SD-карты: {e}"})
 
 
 class SdData(QtWidgets.QWidget, LogMixin):
@@ -92,6 +105,8 @@ class SdData(QtWidgets.QWidget, LogMixin):
         super().__init__(parent)
         self.logger = logger
         self.file_rows = []
+        self._file_snapshot = None
+        self.thread_get_files = None
         layout = QtWidgets.QVBoxLayout()
 
         hlayout_buttons = QtWidgets.QHBoxLayout()
@@ -115,22 +130,55 @@ class SdData(QtWidgets.QWidget, LogMixin):
         hlayout_buttons.addWidget(self.file_filter, 1)
 
         layout.addLayout(hlayout_buttons)
+        self.cached_notice = QtWidgets.QLabel(
+            "Последний список с SD-карты. Обновите список для работы с файлами.", self
+        )
+        self.cached_notice.setWordWrap(True)
+        self.cached_notice.hide()
+        layout.addWidget(self.cached_notice)
         layout.addWidget(self.scroll_files)
 
         self.setLayout(layout)
 
     def get_files(self):
-        self.thread_get_files = GetFilesThread(
-            parent=self,
-        )
-        self.thread_get_files.finished.connect(lambda: self.btn_get_files.setEnabled(True))
+        self.thread_get_files = GetFilesThread(self)
+        self.thread_get_files.finished.connect(self._files_finished)
         self.thread_get_files.log.connect(self.set_log)
-        self.thread_get_files.files.connect(self.set_files_list)
+        self.thread_get_files.files.connect(self._files_received)
         self.thread_get_files.start()
         self.btn_get_files.setEnabled(False)
 
-    def set_files_list(self, files: List[dict]):
+    @pyqtSlot(list)
+    def _files_received(self, files):
+        worker = self.sender()
+        if worker is self.thread_get_files and worker.connection == sd_connection():
+            self._file_snapshot = {"connection": worker.connection, "files": files}
+            self.set_files_list(files)
+
+    @pyqtSlot()
+    def _files_finished(self):
+        worker = self.sender()
+        if worker is self.thread_get_files:
+            self.thread_get_files = None
+            self.btn_get_files.setEnabled(True)
+        worker.deleteLater()
+
+    def listing_snapshot(self):
+        if self._file_snapshot and self._file_snapshot["connection"] == sd_connection():
+            return self._file_snapshot
+        return None
+
+    def restore_listing(self, snapshot):
+        if not isinstance(snapshot, dict) or snapshot.get("connection") != sd_connection():
+            return
+        files = snapshot.get("files")
+        if isinstance(files, list):
+            self._file_snapshot = snapshot
+            self.set_files_list(files, cached=True)
+
+    def set_files_list(self, files, *, cached=False):
         self.file_rows = []
+        self.cached_notice.setVisible(cached)
         # Очистка макета перед добавлением новых элементов
         while self.glayout_files.count():
             child = self.glayout_files.takeAt(0)
@@ -140,14 +188,13 @@ class SdData(QtWidgets.QWidget, LogMixin):
         skip_prefixes = ("SYSTEM~", "FSEVE~", "SPOTL~", "TRASH~")
         # Device filenames contain YYYYMMDD_HHMMSS, so descending name order
         # puts recent recordings first without changing the firmware/API.
-        ordered = sorted(
-            files,
-            key=lambda info: (info.get("name") or "").casefold() if isinstance(info, dict) else info.casefold(),
-            reverse=True,
-        )
-        for i, file_info in enumerate(ordered):
-            file = file_info.get("name") if isinstance(file_info, dict) else file_info
-            size = file_info.get("size", -1) if isinstance(file_info, dict) else -1
+        entries = []
+        for info in files:
+            name, size = (info.get("name"), info.get("size")) if isinstance(info, dict) else (info, None)
+            if isinstance(name, str):
+                entries.append((name, size))
+        entries.sort(key=lambda entry: entry[0].casefold(), reverse=True)
+        for i, (file, size) in enumerate(entries):
             if (
                 not file
                 or file.startswith(".")
@@ -157,12 +204,14 @@ class SdData(QtWidgets.QWidget, LogMixin):
                 continue
             btn_download = QtWidgets.QPushButton("Download", self)
             btn_download.clicked.connect(partial(self.download_file, file, i))
+            btn_download.setEnabled(not cached)
             setattr(self, f"btn_download_{i}", btn_download)
             btn_delete = QtWidgets.QPushButton("Delete", self)
             btn_delete.clicked.connect(partial(self.delete_file, file, i))
+            btn_delete.setEnabled(not cached)
             setattr(self, f"btn_delete_{i}", btn_delete)
-            size_mb = f"{size / (1024 * 1024):.2f} MB" if size and size > 0 else "N/A"
-            label = QtWidgets.QLabel(f"{file} ({size_mb})", self)
+            label = QtWidgets.QLabel(f"{file} ({format_file_size(size)})", self)
+            label.setTextFormat(Qt.PlainText)
             self.glayout_files.addWidget(label, i, 0)
             self.glayout_files.addWidget(btn_download, i, 1)
             self.glayout_files.addWidget(btn_delete, i, 2)
@@ -193,13 +242,13 @@ class SdData(QtWidgets.QWidget, LogMixin):
 
         def on_progress(downloaded: int, total: int):
             if total <= 0:
-                progress_dialog.setLabelText(f"Downloading {file}: {downloaded} bytes")
+                progress_dialog.setLabelText(f"Downloading {file}: {format_file_size(downloaded)}")
                 return
             percent = int(downloaded * 100 / total)
-            mb_done = downloaded / (1024 * 1024)
-            mb_total = total / (1024 * 1024)
             progress_dialog.setValue(percent)
-            progress_dialog.setLabelText(f"{file}: {percent}% ({mb_done:.2f}/{mb_total:.2f} MB)")
+            progress_dialog.setLabelText(
+                f"{file}: {percent}% ({format_file_size(downloaded)} / {format_file_size(total)})"
+            )
 
         progress_dialog.canceled.connect(self.thread_download.cancel)
         self.thread_download.progress.connect(on_progress)

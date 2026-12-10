@@ -9,13 +9,35 @@ from api.constants import HTTP, DEVICE_MAC, WIFI_TYPES, WIFI, GAIN_TYPES
 logger = logging.getLogger(__name__)
 
 
-class State:
-    if platform.system() == "Darwin":  # macOS
-        # будет хранить настройки в ~/Library/Preferences/ASC.EspAdc.plist
-        settings = QSettings("ASC", "EspAdc")
-    else:
-        settings = QSettings("settings.ini", QSettings.Format.IniFormat)
+def import_legacy_settings(settings, legacy):
+    if settings.value("Migration/ini_imported", False, type=bool):
+        return
+    for key in legacy.allKeys():
+        if not settings.contains(key):
+            settings.setValue(key, legacy.value(key))
+    settings.setValue("Migration/ini_imported", True)
+    settings.sync()
 
+
+def application_settings():
+    system = platform.system()
+    if system in ("Windows", "Darwin"):
+        settings = QSettings(QSettings.NativeFormat, QSettings.UserScope, "ASC", "EspAdc")
+        if system == "Windows":
+            import_legacy_settings(settings, QSettings("settings.ini", QSettings.IniFormat))
+        return settings
+    return QSettings("settings.ini", QSettings.IniFormat)
+
+
+def setting_value(settings, key, default):
+    try:
+        return settings.value(key, default, type=type(default))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+class State:
+    settings = application_settings()
     adapter: str = HTTP
     host: str = settings.value("Init/host", "192.168.4.1")
     port: Union[int, str] = settings.value("Init/port", 80)
@@ -29,13 +51,13 @@ class State:
     ssid: str = settings.value("WIFI/ssid", "esp")
     pwd: str = settings.value("WIFI/pwd", "12345678")
 
-    gain: GAIN_TYPES = int(settings.value("Config/gain", 0))
+    gain: GAIN_TYPES = setting_value(settings, "Config/gain", 0)
 
     is_measuring: bool = False
-    duration: int = int(settings.value("Measure/duration", 60))
-    is_plot_data: bool = settings.value("Measure/is_plot_data", "true") == "true"
-    plot_window: int = int(settings.value("Measure/plot_window", 20))
-    rps: int = int(settings.value("Measure/rps", 5))
+    duration: int = setting_value(settings, "Measure/duration", 60)
+    is_plot_data: bool = setting_value(settings, "Measure/is_plot_data", True)
+    plot_window: int = setting_value(settings, "Measure/plot_window", 20)
+    rps: int = setting_value(settings, "Measure/rps", 5)
 
     @classmethod
     def store_state(cls):

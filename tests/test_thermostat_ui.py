@@ -6,11 +6,12 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from queue import Queue
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt5 import QtCore, QtGui, QtWidgets
+from PyQt5 import QtCore, QtGui, QtTest, QtWidgets
 
 from application.app import App
 from application.widgets.thermostat import ThermostatWidget
@@ -29,6 +30,60 @@ class ThermostatUiTests(unittest.TestCase):
             self.app.processEvents()
             time.sleep(0.002)
         self.assertTrue(condition(), "Qt worker did not finish in time")
+
+    def test_enter_updates_the_running_heater_and_preserves_hysteresis(self):
+        readings = Queue()
+        devices = []
+
+        class InteractiveSerial(FakeSerial):
+            def read(self, size):
+                if self.reporting and not self.pending and not readings.empty():
+                    self._report(readings.get_nowait())
+                return super().read(size)
+
+        def factory(*args, **kwargs):
+            device = InteractiveSerial(*args, **kwargs)
+            devices.append(device)
+            return device
+
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "api.thermostat.serial.Serial", side_effect=factory
+        ), patch("api.thermostat.ThermostatSession.BOOT_DELAY", 0):
+            widget = ThermostatWidget()
+            try:
+                widget.show()
+                widget.port.setEditText("fake")
+                widget.directory.setText(directory)
+                widget.start()
+                self.pump_until(lambda: len(widget.times) == 1)
+                self.assertIn(b"M104 S30\n", devices[0].commands)
+                self.assertTrue(widget.target.isEnabled())
+                widget.target.setFocus()
+                editor = widget.target.lineEdit()
+                editor.selectAll()
+                QtTest.QTest.keyClicks(editor, "31")
+                QtTest.QTest.keyClick(editor, QtCore.Qt.Key_Return)
+                self.assertIn("Ожидает", widget.temperature_feedback.text())
+                readings.put(30)
+                self.pump_until(lambda: b"M104 S31\n" in devices[0].commands)
+                self.pump_until(lambda: "Применено" in widget.temperature_feedback.text())
+
+                readings.put(31)
+                self.pump_until(lambda: b"M104 S0\n" in devices[0].commands)
+                widget.target.setValue(30)
+                widget.apply_button.click()
+                readings.put(30)
+                self.pump_until(lambda: "Применено: цель 30 °C" == widget.temperature_feedback.text())
+                self.assertEqual(devices[0].commands.count(b"M104 S30\n"), 1)
+                readings.put(29)
+                self.pump_until(lambda: devices[0].commands.count(b"M104 S30\n") == 2)
+                self.assertEqual(len(devices), 1)
+            finally:
+                widget.shutdown()
+                self.pump_until(widget._is_idle)
+                widget.close()
+                widget.deleteLater()
+                self.app.processEvents()
 
     def test_threaded_session_exports_full_graph_and_keeps_display_bounded(self):
         main_thread = threading.get_ident()
@@ -98,7 +153,12 @@ class ThermostatUiTests(unittest.TestCase):
             "api.thermostat.serial.Serial", side_effect=factory
         ), patch("api.thermostat.ThermostatSession.BOOT_DELAY", 0), patch(
             "application.app.State.store_state"
-        ) as store:
+        ) as store, patch(
+            "application.app.State.settings",
+            QtCore.QSettings(str(Path(directory) / "settings.ini"), QtCore.QSettings.IniFormat),
+        ), patch(
+            "store.snapshot.snapshot_path", return_value=Path(directory) / "session.json"
+        ):
             window = App()
             widget = window.centralWidget().thermostat_widget
             try:

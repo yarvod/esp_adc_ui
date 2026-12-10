@@ -10,7 +10,8 @@ from application.widgets.log import LogWidget, LogHandler
 from application.widgets.thermostat import ThermostatWidget
 from application.widgets.dialogs.update_dialog import UpdateController
 from application.version import __version__
-from store.state import State
+from store.snapshot import load_snapshot, save_snapshot
+from store.state import State, setting_value
 
 
 class MainWidget(QtWidgets.QWidget):
@@ -19,10 +20,14 @@ class MainWidget(QtWidgets.QWidget):
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
-        self.tabs = QtWidgets.QTabWidget(self)
+        self.vertical_splitter = QtWidgets.QSplitter(QtCore.Qt.Vertical, self)
+        self.vertical_splitter.setChildrenCollapsible(False)
+        self.vertical_splitter.setHandleWidth(8)
+        layout.addWidget(self.vertical_splitter)
+        self.tabs = QtWidgets.QTabWidget(self.vertical_splitter)
         self.tabs.setTabPosition(QtWidgets.QTabWidget.North)
         self.tabs.setDocumentMode(True)
-        layout.addWidget(self.tabs)
+        self.vertical_splitter.addWidget(self.tabs)
 
         # Widgets are created once: switching tabs preserves acquisition and state.
         measurements = QtWidgets.QWidget()
@@ -74,22 +79,28 @@ class MainWidget(QtWidgets.QWidget):
         sd_layout.addWidget(self.sd_data, 1)
         self._add_tab(sd_page, "SD-карта")
 
-        self.log_widget = LogWidget(self.tabs)
-        self.log_widget.setTitle("События и ошибки")
-        self.tabs.addTab(self.log_widget, "Журнал")
+        self.log_splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal, self.vertical_splitter)
+        self.log_splitter.setHandleWidth(8)
+        self.log_widget = LogWidget(self.log_splitter)
+        self.log_splitter.addWidget(self.log_widget)
+        self.log_splitter.addWidget(QtWidgets.QWidget(self.log_splitter))
+        self.log_splitter.setCollapsible(0, False)
+        self.log_splitter.setStretchFactor(0, 1)
+        self.log_splitter.setSizes([1000, 0])
+        self.log_splitter.handle(1).setToolTip("Перетащите для изменения ширины журнала")
+        self.vertical_splitter.addWidget(self.log_splitter)
+        self.vertical_splitter.setStretchFactor(0, 1)
+        self.vertical_splitter.setSizes([480, 155])
+        self.vertical_splitter.handle(1).setToolTip("Перетащите для изменения высоты журнала")
 
-        # logging config
         logger = logging.getLogger()
         logger.setLevel(logging.INFO)
-
         log_widget_handler = LogHandler(self.log_widget)
-        stream_handler = logging.StreamHandler()
-        formatter = logging.Formatter("[%(asctime)s] [%(levelname)s] %(message)s")
-        log_widget_handler.setFormatter(formatter)
-        stream_handler.setFormatter(formatter)
-
+        log_widget_handler.setFormatter(
+            logging.Formatter("[%(asctime)s] [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+        )
         logger.addHandler(log_widget_handler)
-        logger.addHandler(stream_handler)
+        self.log_widget.destroyed.connect(lambda: logger.removeHandler(log_widget_handler))
 
     def _add_tab(self, content, title):
         # Scroll only when needed on small screens; tab contents cannot enlarge the window.
@@ -98,6 +109,42 @@ class MainWidget(QtWidgets.QWidget):
         scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
         scroll.setWidget(content)
         self.tabs.addTab(scroll, title)
+
+    def restore_preferences(self, settings):
+        self.vertical_splitter.restoreState(setting_value(settings, "Window/vertical_splitter", QtCore.QByteArray()))
+        self.log_splitter.restoreState(setting_value(settings, "Window/log_splitter", QtCore.QByteArray()))
+        for key, tabs in (("Window/tab", self.tabs), ("Window/settings_tab", self.config_group.tabs)):
+            index = setting_value(settings, key, tabs.currentIndex())
+            if 0 <= index < tabs.count():
+                tabs.setCurrentIndex(index)
+        self.connection_group.restore_preferences(settings)
+        self.thermostat_widget.restore_preferences(settings)
+        self.config_group.acquisition.restore_preferences(settings)
+        self.sd_data.file_filter.setText(setting_value(settings, "SD/filter", ""))
+
+    def save_preferences(self, settings):
+        settings.setValue("Window/vertical_splitter", self.vertical_splitter.saveState())
+        settings.setValue("Window/log_splitter", self.log_splitter.saveState())
+        settings.setValue("Window/tab", self.tabs.currentIndex())
+        settings.setValue("Window/settings_tab", self.config_group.tabs.currentIndex())
+        self.connection_group.save_preferences(settings)
+        self.thermostat_widget.save_preferences(settings)
+        self.config_group.acquisition.save_preferences(settings)
+        settings.setValue("SD/filter", self.sd_data.file_filter.text())
+
+    def restore_content(self, snapshot):
+        self.log_widget.restore_snapshot(snapshot.get("journal"))
+        self.sd_data.restore_listing(snapshot.get("sd_listing"))
+        paths = snapshot.get("thermostat_files")
+        if isinstance(paths, str):
+            self.thermostat_widget.files.setText(paths)
+
+    def content_snapshot(self):
+        return {
+            "journal": self.log_widget.snapshot(),
+            "sd_listing": self.sd_data.listing_snapshot(),
+            "thermostat_files": self.thermostat_widget.files.text(),
+        }
 
 
 class App(QtWidgets.QMainWindow):
@@ -113,24 +160,32 @@ class App(QtWidgets.QMainWindow):
         self._close_timer = QtCore.QTimer(self)
         self._close_timer.setSingleShot(True)
         self._close_timer.timeout.connect(self.close)
-        screen = self.screen() or QtWidgets.QApplication.primaryScreen()
-        if screen:
-            available = screen.availableGeometry()
-            self.resize(min(1050, available.width() - 48), min(680, available.height() - 64))
-            self.move(available.center() - self.rect().center())
-        else:
-            self.resize(1050, 680)
+        self.centralWidget().restore_preferences(State.settings)
+        geometry = setting_value(State.settings, "Window/geometry", QtCore.QByteArray())
+        if not self.restoreGeometry(geometry):
+            screen = self.screen() or QtWidgets.QApplication.primaryScreen()
+            if screen:
+                available = screen.availableGeometry()
+                self.resize(min(1050, available.width() - 48), min(680, available.height() - 64))
+                self.move(available.center() - self.rect().center())
+            else:
+                self.resize(1050, 680)
         self.show()
+        self.centralWidget().restore_content(load_snapshot())
 
     def closeEvent(self, event):
         State.is_measuring = False
-        thermostat_ready = self.centralWidget().thermostat_widget.shutdown()
+        main = self.centralWidget()
+        thermostat_ready = main.thermostat_widget.shutdown()
         # Keep the event loop alive until serial cleanup, exports and other workers finish.
         if not thermostat_ready or any(thread.isRunning() for thread in self.findChildren(QtCore.QThread)):
             event.ignore()
             self._close_timer.start(100)
             return
+        State.settings.setValue("Window/geometry", self.saveGeometry())
+        main.save_preferences(State.settings)
         State.store_state()
+        save_snapshot(main.content_snapshot())
         if not self.update_controller.launch_pending():
             event.ignore()
             return

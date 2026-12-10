@@ -5,10 +5,11 @@ from pathlib import Path
 
 import pyqtgraph as pg
 from pyqtgraph.exporters import ImageExporter
-from PyQt5 import QtCore, QtWidgets
+from PyQt5 import QtCore, QtGui, QtWidgets
 from serial.tools import list_ports
 
 from api.thermostat import ThermostatConfig, ThermostatSession
+from store.state import setting_value
 
 
 logger = logging.getLogger(__name__)
@@ -73,6 +74,7 @@ class ThermostatWidget(QtWidgets.QWidget):
         self.result = None
         self.failed = False
         self.controlling_heater = True
+        self.pending_temperatures = None
         self.dirty = False
         self.times, self.temps_t, self.temps_b = (deque(maxlen=500) for _ in range(3))
 
@@ -119,6 +121,17 @@ class ThermostatWidget(QtWidgets.QWidget):
         self.heat_on = self._temperature(29.5)
         self.heat_off = self._temperature(31.0)
         self.target = self._temperature(30.0)
+        self.temperature_fields = {"heat_on": self.heat_on, "heat_off": self.heat_off, "target": self.target}
+        for field in self.temperature_fields.values():
+            field.setToolTip("Enter применяет пороги и уставку")
+            for key in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
+                shortcut = QtWidgets.QShortcut(QtGui.QKeySequence(key), field)
+                shortcut.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
+                shortcut.activated.connect(self.apply_temperatures)
+        self.apply_button = QtWidgets.QPushButton("Применить (Enter)", self)
+        self.apply_button.clicked.connect(self.apply_temperatures)
+        self.temperature_feedback = QtWidgets.QLabel(self)
+        self.temperature_feedback.setWordWrap(True)
         self.heater = QtWidgets.QCheckBox("Управлять нагревом", self)
         self.heater.setChecked(True)
         self.heater.setToolTip("При запуске включает управление нагревателем T и вентилятор (M106 S255)")
@@ -135,18 +148,22 @@ class ThermostatWidget(QtWidgets.QWidget):
         form.addRow("Включение, °C:", self.heat_on)
         form.addRow("Выключение, °C:", self.heat_off)
         form.addRow("Цель, °C:", self.target)
+        form.addRow(self.apply_button)
+        form.addRow(self.temperature_feedback)
         form.addRow(self.heater)
         form.addRow("Точек на графике:", self.window)
         form.addRow("Папка сессий:", self.directory)
         form.addRow(browse)
-        controls.addLayout(form)
         self.start_button = QtWidgets.QPushButton("Запустить", self)
         self.stop_button = QtWidgets.QPushButton("Остановить", self)
         self.stop_button.setEnabled(False)
         self.start_button.clicked.connect(self.start)
         self.stop_button.clicked.connect(self.stop)
-        controls.addWidget(self.start_button)
-        controls.addWidget(self.stop_button)
+        session_buttons = QtWidgets.QHBoxLayout()
+        session_buttons.addWidget(self.start_button)
+        session_buttons.addWidget(self.stop_button)
+        controls.addLayout(session_buttons)
+        controls.addLayout(form)
         note = QtWidgets.QLabel(
             "T — нагреватель, B — стол.\n"
             "Гистерезис работает по T.\n"
@@ -157,6 +174,7 @@ class ThermostatWidget(QtWidgets.QWidget):
         controls.addWidget(note)
         self.files = QtWidgets.QLabel("", self)
         self.files.setWordWrap(True)
+        self.files.setTextFormat(QtCore.Qt.PlainText)
         self.files.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
         controls.addWidget(self.files)
         controls.addStretch()
@@ -165,9 +183,6 @@ class ThermostatWidget(QtWidgets.QWidget):
             self.port,
             self.refresh,
             self.baudrate,
-            self.heat_on,
-            self.heat_off,
-            self.target,
             self.heater,
             self.window,
             self.directory,
@@ -199,6 +214,51 @@ class ThermostatWidget(QtWidgets.QWidget):
         field.setValue(value)
         return field
 
+    def _temperature_values(self):
+        for field in self.temperature_fields.values():
+            field.interpretText()
+        return {name: field.value() for name, field in self.temperature_fields.items()}
+
+    def _port_name(self):
+        text = self.port.currentText().strip()
+        if text == self.port.itemText(self.port.currentIndex()):
+            return self.port.currentData() or ""
+        return text
+
+    def restore_preferences(self, settings):
+        port = setting_value(settings, "Thermostat/port", "")
+        if port:
+            self.port.setEditText(port)
+        baudrate = setting_value(settings, "Thermostat/baudrate", self.baudrate.currentText())
+        self.baudrate.setCurrentText(baudrate)
+        for name, field in self.temperature_fields.items():
+            field.setValue(setting_value(settings, f"Thermostat/{name}", field.value()))
+        self.heater.setChecked(setting_value(settings, "Thermostat/control_heater", self.heater.isChecked()))
+        self.window.setValue(setting_value(settings, "Thermostat/plot_window", self.window.value()))
+        self.directory.setText(setting_value(settings, "Thermostat/data_dir", self.directory.text()))
+
+    def save_preferences(self, settings):
+        settings.setValue("Thermostat/port", self._port_name())
+        settings.setValue("Thermostat/baudrate", self.baudrate.currentText())
+        for name, value in self._temperature_values().items():
+            settings.setValue(f"Thermostat/{name}", value)
+        settings.setValue("Thermostat/control_heater", self.heater.isChecked())
+        settings.setValue("Thermostat/plot_window", self.window.value())
+        settings.setValue("Thermostat/data_dir", self.directory.text())
+
+    def apply_temperatures(self):
+        try:
+            values = self._temperature_values()
+            if self.thread is None:
+                ThermostatConfig(**values)
+                self.temperature_feedback.setText("Будет применено при запуске сеанса.")
+            elif self.controlling_heater and not self.thread.stop_event.is_set():
+                self.pending_temperatures = self.thread.session.set_temperatures(**values)
+                self.temperature_feedback.setText("Ожидает измерения температуры…")
+        except ValueError as exc:
+            self.pending_temperatures = None
+            self.temperature_feedback.setText(str(exc))
+
     def choose_directory(self):
         path = QtWidgets.QFileDialog.getExistingDirectory(self, "Папка сессий", self.directory.text())
         if path:
@@ -218,7 +278,7 @@ class ThermostatWidget(QtWidgets.QWidget):
     def _ports_ready(self, ports):
         if self.closing or self.thread is not None:
             return
-        selected = self.port.currentData() or self.port.currentText()
+        selected = self._port_name()
         self.port.clear()
         self.port.addItem("Авто", "")
         for device, description in ports:
@@ -226,7 +286,7 @@ class ThermostatWidget(QtWidgets.QWidget):
         index = self.port.findData(selected)
         if index >= 0:
             self.port.setCurrentIndex(index)
-        elif selected != "Авто":
+        elif selected:
             self.port.setEditText(selected)
 
     @QtCore.pyqtSlot()
@@ -239,19 +299,15 @@ class ThermostatWidget(QtWidgets.QWidget):
     def start(self):
         if self.thread is not None or self.save_thread is not None or self.export_graph is not None or self.closing:
             return
-        text = self.port.currentText().strip()
-        port = self.port.currentData() if text == self.port.itemText(self.port.currentIndex()) else text
         try:
             if not self.directory.text().strip():
                 raise ValueError("Выберите папку сессий")
             config = ThermostatConfig(
-                port=port or "",
+                port=self._port_name(),
                 baudrate=int(self.baudrate.currentText()),
-                heat_on=self.heat_on.value(),
-                heat_off=self.heat_off.value(),
-                target=self.target.value(),
                 control_heater=self.heater.isChecked(),
                 data_dir=Path(self.directory.text()).expanduser(),
+                **self._temperature_values(),
             )
         except ValueError as exc:
             QtWidgets.QMessageBox.warning(self, "Параметры термостата", str(exc))
@@ -266,9 +322,11 @@ class ThermostatWidget(QtWidgets.QWidget):
         self.result = None
         self.failed = False
         self.controlling_heater = config.control_heater
-        self._set_running(True)
+        self.pending_temperatures = None
+        self.temperature_feedback.clear()
         self.status.setText("Поиск устройства…")
         self.thread = TemperatureThread(config, self)
+        self._set_running(True)
         self.thread.sample.connect(self._sample)
         self.thread.status.connect(self._status)
         self.thread.message.connect(self._message)
@@ -279,16 +337,20 @@ class ThermostatWidget(QtWidgets.QWidget):
         self.thread.start()
 
     def _set_running(self, running):
+        active = self.thread is not None and not self.thread.stop_event.is_set() and not self.closing
+        can_apply = not self.closing and (not running or (active and self.controlling_heater))
+        for control in (*self.temperature_fields.values(), self.apply_button):
+            control.setEnabled(can_apply)
         for control in self.controls:
             control.setEnabled(not running and not self.closing)
         self.refresh.setEnabled(not running and self.scan_thread is None and not self.closing)
         self.start_button.setEnabled(not running and not self.closing)
-        self.stop_button.setEnabled(running and not self.closing)
+        self.stop_button.setEnabled(active)
 
     def stop(self):
         if self.thread is not None:
             self.thread.stop()
-            self.stop_button.setEnabled(False)
+            self._set_running(True)
             self.status.setText("Остановка и сохранение…")
 
     @QtCore.pyqtSlot(object)
@@ -300,9 +362,19 @@ class ThermostatWidget(QtWidgets.QWidget):
         t, b = sample["T"], sample["B"]
         self.values.setText(f"T: {t:.2f} °C    B: {b:.2f} °C    Δ: {t - b:+.2f} °C")
         heating = "Нагрев включён" if sample["heating"] else "Нагрев выключен"
-        if not self.controlling_heater:
-            heating = "Только мониторинг"
-        self.summary.setText(f"Точек: {sample['count']} · {sample['elapsed']:.0f} с · {heating}")
+        config = sample["temperature_config"]
+        details = f"Цель {config.target:g} °C · {heating}" if self.controlling_heater else "Только мониторинг"
+        self.summary.setText(f"Точек: {sample['count']} · {sample['elapsed']:.0f} с · {details}")
+        if config == self.pending_temperatures:
+            self.pending_temperatures = None
+            self.temperature_feedback.setText(f"Применено: цель {config.target:g} °C")
+            logger.info(
+                "Термостат: цель %g °C, включение при %g °C, выключение при %g °C. %s",
+                config.target,
+                config.heat_on,
+                config.heat_off,
+                heating,
+            )
         for row, name in enumerate(("T", "B", "delta")):
             for col, key in enumerate(("min", "max", "mean", "std")):
                 self.statistics.setItem(row, col, QtWidgets.QTableWidgetItem(f"{sample['stats'][name][key]:.3f}"))
@@ -345,6 +417,7 @@ class ThermostatWidget(QtWidgets.QWidget):
         self.redraw()
         self.thread.deleteLater()
         self.thread = None
+        self._set_running(True)
         if self.result and self.result["times"]:
             graph = None
             try:
@@ -406,6 +479,9 @@ class ThermostatWidget(QtWidgets.QWidget):
 
     def _complete(self):
         self._set_running(False)
+        if self.pending_temperatures is not None:
+            self.pending_temperatures = None
+            self.temperature_feedback.setText("Будет применено при запуске сеанса.")
         state = "Управление нагревом завершено" if self.controlling_heater else "Только мониторинг"
         self.summary.setText(self.summary.text().rsplit(" · ", 1)[0] + " · " + state)
         if not self.failed:
