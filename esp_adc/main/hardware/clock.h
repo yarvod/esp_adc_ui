@@ -14,7 +14,8 @@ public:
     uint64_t monotonic_ms() const override;
     void set_poll_interval(uint32_t value) override { poll_interval_ms_ = value; }
 private:
-    platform::Mutex mutex_;
+    // Lock order: device -> state. Readers of the time take only the state lock.
+    platform::Mutex device_mutex_, mutex_;
     rtc::Ds1302 device_;
     rtc::Clock clock_;
     std::atomic<uint32_t> poll_interval_ms_{20};

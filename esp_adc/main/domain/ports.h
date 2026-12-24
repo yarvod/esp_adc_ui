@@ -27,11 +27,14 @@ public:
     virtual ~ConfigStorePort() = default;
     virtual Result load(AcquisitionConfig &config) = 0;
     virtual Result save(const AcquisitionConfig &config) = 0;
+    // Name of the recording in progress; empty when none. Lets it continue after a reset.
+    virtual std::string active_recording() { return {}; }
+    virtual void set_active_recording(const std::string &) {}
 };
 class FileReader {
 public:
     virtual ~FileReader() = default;
-    virtual uint64_t size() const = 0;
+    virtual uint64_t size() const = 0; // Whole file, regardless of the starting offset.
     virtual Result read(char *buffer, size_t capacity, size_t &bytes) = 0;
 };
 class StoragePort {
@@ -44,7 +47,8 @@ public:
     virtual Result append(const std::string &filename, const Sample *samples, size_t count) = 0;
     virtual Result list(std::vector<FileInfo> &files) = 0;
     virtual Result remove(const std::string &filename) = 0;
-    virtual Result open(const std::string &filename, std::unique_ptr<FileReader> &reader) = 0;
+    virtual Result open(const std::string &filename, uint64_t offset, std::unique_ptr<FileReader> &reader) = 0;
+    virtual Result recover() { return {}; } // Remount after a failed write.
 };
 class NetworkPort {
 public:

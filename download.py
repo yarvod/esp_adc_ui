@@ -1,12 +1,25 @@
-from api import EspAdc
+import argparse
+import sys
+
+from cli import ERRORS, add_connection_arguments, connect
 
 
-def download_file_from_esp(host, port, file_name, output_file):
-    with EspAdc(host=host, port=port) as device:
-        ok, message = device.download_file(file_name, dest_path=output_file)
-        print(message)
-        return ok
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Download a recording from the ESP SD card")
+    add_connection_arguments(parser)
+    parser.add_argument("filename")
+    parser.add_argument("output", nargs="?", help="Local file; the same name by default")
+    args = parser.parse_args(argv)
+    try:
+        with connect(args) as device:
+            print(device.download_file(args.filename, dest_path=args.output)[1])
+        return 0
+    except KeyboardInterrupt:
+        return 130
+    except ERRORS as error:
+        print(str(error), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    download_file_from_esp("192.168.4.1", 80, "test.txt", "test.txt")
+    sys.exit(main())

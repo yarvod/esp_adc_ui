@@ -16,7 +16,7 @@ class ConfigThread(QtCore.QThread):
     def __init__(self, parent, value=None):
         super().__init__(parent)
         self.value = value
-        self.connection = dict(host=State.host, port=State.port, adapter=State.adapter)
+        self.connection = State.connection()
 
     def run(self):
         try:

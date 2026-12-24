@@ -1,1 +1,2 @@
-# The ESP HTTP CLI uses only the Python standard library.
+# The CLI over Wi-Fi uses only the Python standard library; pyserial is needed for USB (--serial).
+pyserial==3.5

@@ -4,7 +4,7 @@ from typing import Union
 
 from PyQt5.QtCore import QSettings
 
-from api.constants import HTTP, DEVICE_MAC, WIFI_TYPES, WIFI, GAIN_TYPES
+from api.constants import ADAPTERS, HTTP, SERIAL, DEVICE_MAC, WIFI_TYPES, WIFI, GAIN_TYPES
 
 logger = logging.getLogger(__name__)
 
@@ -36,9 +36,15 @@ def setting_value(settings, key, default):
         return default
 
 
+def stored_adapter(settings):
+    adapter = setting_value(settings, "Init/adapter", HTTP)
+    return adapter if adapter in ADAPTERS else HTTP
+
+
 class State:
     settings = application_settings()
-    adapter: str = HTTP
+    adapter: str = stored_adapter(settings)
+    serial_port: str = setting_value(settings, "Init/serial_port", "")
     host: str = settings.value("Init/host", "192.168.4.1")
     port: Union[int, str] = settings.value("Init/port", 80)
     if not str(port).isdigit():
@@ -60,8 +66,16 @@ class State:
     rps: int = setting_value(settings, "Measure/rps", 5)
 
     @classmethod
+    def connection(cls) -> dict:
+        """EspAdc arguments of the initialized connection."""
+        if cls.adapter == SERIAL:
+            return {"adapter": cls.adapter, "serial_port": cls.serial_port}
+        return {"adapter": cls.adapter, "host": cls.host, "port": cls.port}
+
+    @classmethod
     def store_state(cls):
         cls.settings.setValue("Init/adapter", cls.adapter)
+        cls.settings.setValue("Init/serial_port", cls.serial_port)
         cls.settings.setValue("Init/host", cls.host)
         cls.settings.setValue("Init/port", cls.port)
         cls.settings.setValue("Init/mac", cls.mac)

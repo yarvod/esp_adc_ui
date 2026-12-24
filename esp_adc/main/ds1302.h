@@ -157,40 +157,96 @@ private:
     void write_register(uint8_t address, uint8_t byte) { start(); send(address); send(byte); stop(); }
 };
 
-// Call under the firmware's RTC mutex. Poll every 20 ms to observe second edges.
+// UTC with milliseconds: the ESP monotonic timer, disciplined by DS1302 second edges.
+//
+// The bit-banged bus has no checksum, so one noisy read must not move or stop the clock:
+// a read that contradicts the running clock is ignored unless it keeps ticking on its own.
 class Clock {
 public:
+    static constexpr uint64_t UNCONFIRMED_MS = 1500;  // No second edge seen yet: oscillator may be stopped.
+    static constexpr uint64_t HOLDOVER_MS = 60000;    // Lost DS1302: keep time on the ESP crystal.
+    static constexpr uint64_t STEP_CONFIRM_MS = 1500;
+
     explicit Clock(Ds1302 &device) : device_(device) {}
     void refresh(uint64_t monotonic_ms) {
         Calendar c;
-        if (!device_.read(c)) { ready_ = false; return; }
-        const uint64_t seconds = epoch_seconds(c);
-        if (!ready_ || seconds != seconds_) {
-            anchor_ms_ = monotonic_ms;
-            seconds_ = seconds;
-            if (!ready_) last_timestamp_ = 0;
-            ready_ = true;
-        }
-        read_ms_ = monotonic_ms;
+        const bool valid_read = device_.read(c);
+        observe(valid_read, valid_read ? epoch_seconds(c) : 0, monotonic_ms, monotonic_ms);
     }
-    uint64_t timestamp(uint64_t monotonic_ms) {
-        if (!ready_ || monotonic_ms - read_ms_ > 1500 || monotonic_ms - anchor_ms_ > 1500) return 0;
-        uint64_t fraction = monotonic_ms - anchor_ms_;
-        if (fraction > 999) fraction = 999;
-        const uint64_t candidate = seconds_ * 1000 + fraction;
-        if (candidate > last_timestamp_) last_timestamp_ = candidate;
+    // started: time just before the bus transfer; now: time after it. A task of higher priority can
+    // stretch this interval, and the second edge may be anywhere in it.
+    void observe(bool valid_read, uint64_t seconds, uint64_t started, uint64_t now) {
+        if (!valid_read) return;
+        if (!ready_) {
+            // Nothing to compare the first read with: wait for a second one that agrees.
+            if (candidate_active_ && seconds - candidate_seconds_ <= 1) { accept(seconds, started, now); return; }
+            candidate_active_ = true;
+            candidate_seconds_ = seconds;
+            return;
+        }
+        const uint64_t running = base_ms_ + (now - anchor_ms_);
+        const uint64_t low = seconds * 1000, high = low + 999;
+        const uint64_t tolerance = locked_ ? 300 : 1000;
+        const bool plausible = running + tolerance >= low && running <= high + tolerance;
+        if (!plausible) { consider_step(seconds, started, now); return; }
+        candidate_active_ = false;
+        if (seconds != edge_seconds_) {
+            // The edge happened between the previous good read and this one: correct
+            // the running clock only when it lies outside that window.
+            const uint64_t latest = low + (now - read_ms_);
+            const uint64_t behind = running < low ? low - running : 0, ahead = running > latest ? running - latest : 0;
+            // Later corrections are gradual, because a step back would repeat timestamps.
+            correction_ = settled_ ? (behind + 31) / 32 - (ahead + 31) / 32 : behind - ahead;
+            edge_seconds_ = seconds;
+            read_ms_ = started;
+            if (settled_) return; // One damaged read looks like an edge too: the next read must confirm it.
+        }
+        read_ms_ = started;
+        if (seconds <= seconds_) return;
+        base_ms_ += correction_; // Modulo 2^64: the correction may be negative.
+        seconds_ = seconds;
+        tick_ms_ = now;
+        settled_ = locked_;
+        locked_ = true;
+    }
+    uint64_t timestamp(uint64_t now) {
+        if (!ready_ || now - tick_ms_ > (locked_ ? HOLDOVER_MS : UNCONFIRMED_MS)) return 0;
+        const uint64_t running = base_ms_ + (now - anchor_ms_);
+        if (running > last_timestamp_) last_timestamp_ = running;
         return last_timestamp_;
     }
     bool set(const Calendar &c, uint64_t monotonic_ms) {
         ready_ = false;
-        last_timestamp_ = 0;
         if (!device_.set(c)) return false;
-        refresh(monotonic_ms);
-        return ready_;
+        accept(epoch_seconds(c), monotonic_ms, monotonic_ms); // Already verified by the driver.
+        return true;
     }
 private:
+    void accept(uint64_t seconds, uint64_t started, uint64_t now) {
+        base_ms_ = seconds * 1000;
+        anchor_ms_ = tick_ms_ = now;
+        read_ms_ = started;
+        seconds_ = edge_seconds_ = seconds;
+        last_timestamp_ = 0;
+        ready_ = true;
+        locked_ = settled_ = candidate_active_ = false;
+    }
+    void consider_step(uint64_t seconds, uint64_t started, uint64_t now) {
+        if (candidate_active_) {
+            const uint64_t elapsed = now - candidate_ms_;
+            const uint64_t expected = candidate_seconds_ + elapsed / 1000;
+            const bool follows = seconds + 1 >= expected && seconds <= expected + 1;
+            if (follows && seconds > candidate_seconds_ && elapsed >= STEP_CONFIRM_MS) { accept(seconds, started, now); return; }
+            if (follows) return;
+        }
+        candidate_active_ = true;
+        candidate_seconds_ = seconds;
+        candidate_ms_ = now;
+    }
     Ds1302 &device_;
-    bool ready_ = false;
-    uint64_t seconds_ = 0, anchor_ms_ = 0, read_ms_ = 0, last_timestamp_ = 0;
+    bool ready_ = false, locked_ = false, settled_ = false, candidate_active_ = false;
+    uint64_t base_ms_ = 0, anchor_ms_ = 0, tick_ms_ = 0, read_ms_ = 0;
+    uint64_t seconds_ = 0, edge_seconds_ = 0, correction_ = 0, last_timestamp_ = 0;
+    uint64_t candidate_seconds_ = 0, candidate_ms_ = 0;
 };
 } // namespace rtc

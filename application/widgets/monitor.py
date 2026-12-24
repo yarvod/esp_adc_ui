@@ -1,7 +1,9 @@
-from typing import List, Dict
+from typing import Dict, List, Optional
 from datetime import datetime, timezone
 
 from PyQt5 import QtWidgets, QtCore
+
+from application.device_status import recording_text
 
 
 class MonitorGroup(QtWidgets.QGroupBox):
@@ -48,6 +50,12 @@ class MonitorGroup(QtWidgets.QGroupBox):
         layout.addLayout(hlayout)
         self.rtc_time = QtWidgets.QLabel("Время измерения RTC: —", self)
         layout.addWidget(self.rtc_time)
+        self.link = QtWidgets.QLabel("Мониторинг остановлен", self)
+        self.recording = QtWidgets.QLabel(recording_text(None), self)
+        for label in (self.link, self.recording):
+            label.setTextFormat(QtCore.Qt.PlainText)
+            label.setWordWrap(True)
+            layout.addWidget(label)
         self.setLayout(layout)
 
     def add_data(self, data: List[Dict]):
@@ -60,6 +68,15 @@ class MonitorGroup(QtWidgets.QGroupBox):
         if timestamp_ms:
             local = datetime.fromtimestamp(timestamp_ms / 1000, timezone.utc).astimezone()
             self.rtc_time.setText(f"Время измерения RTC: {local.strftime('%d.%m.%Y %H:%M:%S %Z')}")
+
+    def show_link(self, text: str, problem: bool = False):
+        self.link.setText(text)
+        self.link.setStyleSheet("color: #d62728;" if problem else "")
+
+    def show_recording(self, recording: Optional[Dict]):
+        self.recording.setText(recording_text(recording))
+        problem = recording is not None and (recording.get("error") or recording.get("dropped"))
+        self.recording.setStyleSheet("color: #d62728;" if problem else "")
 
     def reset_values(self):
         for i in range(1, 4):

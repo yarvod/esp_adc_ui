@@ -1,38 +1,84 @@
 import logging
+import threading
 import time
 
 from PyQt5 import QtWidgets
 from PyQt5.QtCore import QThread, pyqtSignal
 
 from api import EspAdc
-from api.constants import WIFI_TYPES, WIFI, WIFI_LABELS, DEVICE_MAC, DEVICE_AP_MAC
+from api.constants import SERIAL, WIFI_TYPES, WIFI, WIFI_LABELS, DEVICE_MAC, DEVICE_AP_MAC
+from api.exceptions import DeviceApiError, DeviceConnectionError
 
 from store.state import State
 
 logger = logging.getLogger(__name__)
 
 
+def wifi_report(wifi):
+    """Return (log level, message) for the state read from the device itself."""
+    station, access_point = wifi["station"], wifi["access_point"]
+    if wifi["radio_off"]:
+        return "error", "Wi-Fi на ESP выключен из-за повторных просадок питания: нужен более мощный блок питания."
+    own = f"сеть ESP «{access_point['ssid']}», IP {access_point['ip']}" if access_point["enabled"] else ""
+    if station["enabled"] and not station["connected"]:
+        return "warning", "ESP не подключена к роутеру" + (f"; доступна {own}" if own else "")
+    router = f"роутер «{wifi['ssid']}», IP {station['ip']}" if station["enabled"] else ""
+    return "info", "Wi-Fi ESP: " + "; ".join(filter(None, (router, own)))
+
+
 class SetUpWifiThread(QThread):
+    HTTP_PAUSE = 5
+    RESTART_PAUSE = 3  # The device restarts one second after its answer.
+    RESTART_TIME = 25  # Including the connection to a router.
+
     log = pyqtSignal(dict)
+    ip = pyqtSignal(str)
 
     def __init__(self, wifi: WIFI_TYPES, ssid: str, pwd: str, parent):
         self.wifi = wifi
         self.ssid = ssid
         self.pwd = pwd
+        self.connection = State.connection()
+        self.stop_event = threading.Event()
         super().__init__(parent)
+
+    def stop(self):
+        self.stop_event.set()
 
     def run(self):
         try:
-            with EspAdc(host=State.host, port=State.port, adapter=State.adapter) as daq:
+            with EspAdc(**self.connection) as daq:
                 daq.set_wifi(self.wifi, self.ssid, self.pwd)
-                self.log.emit({"type": "info", "msg": "Setting up wifi ..."})
-                time.sleep(5)
                 State.wifi = self.wifi
                 State.ssid = self.ssid
                 State.pwd = self.pwd
-                self.log.emit({"type": "info", "msg": f"Wifi {self.wifi} {self.ssid} is Set up"})
+                self.log.emit({"type": "info", "msg": "Setting up wifi ..."})
+                if self.connection["adapter"] == SERIAL:
+                    self._wait_for_wifi(daq)
+                elif not self.stop_event.wait(self.HTTP_PAUSE):
+                    self.log.emit({"type": "info", "msg": f"Wifi {self.wifi} {self.ssid} is Set up"})
         except Exception as e:
             self.log.emit({"type": "error", "msg": str(e)})
+
+    def _wait_for_wifi(self, daq):
+        """The USB port survives the restart, so the device itself reports the result."""
+        deadline = time.monotonic() + self.RESTART_TIME
+        state, pause = None, self.RESTART_PAUSE
+        while time.monotonic() < deadline and not self.stop_event.wait(pause):
+            pause = 1
+            try:
+                state = daq.get_wifi()
+            except (DeviceConnectionError, DeviceApiError, OSError):
+                continue  # Still starting.
+            if state["radio_off"] or not state["station"]["enabled"] or state["station"]["connected"]:
+                break
+        if self.stop_event.is_set():
+            return
+        if state is None:
+            raise DeviceConnectionError("Настройки Wi-Fi сохранены, но ESP не отвечает по USB после перезапуска")
+        level, message = wifi_report(state)
+        self.ip.emit(state["ip"])
+        self.log.emit({"type": level, "msg": message})
 
 
 class CheckIPThread(QThread):
@@ -42,9 +88,17 @@ class CheckIPThread(QThread):
     def __init__(self, parent, mac: str):
         super().__init__(parent)
         self.mac = mac
+        self.connection = State.connection()
 
     def run(self):
         try:
+            if self.connection["adapter"] == SERIAL:
+                with EspAdc(**self.connection) as daq:
+                    state = daq.get_wifi()
+                level, message = wifi_report(state)
+                self.ip.emit(state["ip"])
+                self.log.emit({"type": level, "msg": message})
+                return
             from api.utils import find_ip_by_mac
 
             ip = find_ip_by_mac(self.mac)
@@ -92,6 +146,7 @@ class SetUpWifiGroup(QtWidgets.QGroupBox):
         self.btn_setup.clicked.connect(self.setup_wifi)
 
         self.btn_check_ip = QtWidgets.QPushButton("Check IP", self)
+        self.btn_check_ip.setToolTip("По USB адрес сообщает сама ESP, по HTTP он ищется в сети по MAC")
         self.btn_check_ip.clicked.connect(self.check_ip)
 
         layout.addRow("wifi:", self.wifi)
@@ -120,6 +175,7 @@ class SetUpWifiGroup(QtWidgets.QGroupBox):
         )
         self.thread_setup_wifi.finished.connect(lambda: self.btn_setup.setEnabled(True))
         self.thread_setup_wifi.log.connect(self.set_log)
+        self.thread_setup_wifi.ip.connect(self.ip.setText)
         self.thread_setup_wifi.start()
         self.btn_setup.setEnabled(False)
 
@@ -146,6 +202,10 @@ class SetUpWifiGroup(QtWidgets.QGroupBox):
         self.thread_check_ip.log.connect(self.set_log)
         self.thread_check_ip.start()
         self.btn_check_ip.setEnabled(False)
+
+    def shutdown(self):
+        for thread in self.findChildren(SetUpWifiThread):
+            thread.stop()
 
     @staticmethod
     def set_log(log: dict):

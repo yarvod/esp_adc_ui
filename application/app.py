@@ -3,6 +3,7 @@ import logging
 from PyQt5 import QtCore, QtWidgets
 from PyQt5.QtGui import QIcon
 
+from api.serial_adapter import hold_serial_port, release_serial_port
 from application.widgets import PlotWidget, SdMeasureGroup, SdData, MonitorGroup, MeasureGroup
 from application.widgets.base_init import BaseInit
 from application.widgets.config_group import ConfigGroup
@@ -79,6 +80,10 @@ class MainWidget(QtWidgets.QWidget):
         sd_layout.addWidget(self.sd_data, 1)
         self._add_tab(sd_page, "SD-карта")
 
+        self.measure_group.recording_changed.connect(self.sd_measure_group.show_recording)
+        self.sd_measure_group.recording_changed.connect(self.measure_group.update_recording)
+        self.connection_group.initialize_group.connection_changed.connect(self._connection_changed)
+
         self.log_splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal, self.vertical_splitter)
         self.log_splitter.setHandleWidth(8)
         self.log_widget = LogWidget(self.log_splitter)
@@ -109,6 +114,22 @@ class MainWidget(QtWidgets.QWidget):
         scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
         scroll.setWidget(content)
         self.tabs.addTab(scroll, title)
+
+    def _connection_changed(self, status):
+        self.sd_data.connection_changed()
+        if self.measure_group.thread_measure is None:
+            recording = status.get("recording")
+            self.measure_group.last_recording = None
+            self.measure_group.update_recording(recording)
+            self.sd_measure_group.show_recording(recording)
+
+    def shutdown(self):
+        """Ask the workers to stop; the threads end by themselves."""
+        self.measure_group.stop_measure()
+        self.sd_measure_group.shutdown()
+        self.sd_data.shutdown()
+        self.connection_group.wifi_group.shutdown()
+        return self.thermostat_widget.shutdown()
 
     def restore_preferences(self, settings):
         self.vertical_splitter.restoreState(setting_value(settings, "Window/vertical_splitter", QtCore.QByteArray()))
@@ -160,6 +181,8 @@ class App(QtWidgets.QMainWindow):
         self._close_timer = QtCore.QTimer(self)
         self._close_timer.setSingleShot(True)
         self._close_timer.timeout.connect(self.close)
+        # The port is opened by the first request and stays open: opening it again can reset the ESP.
+        hold_serial_port(State.connection().get("serial_port"))
         self.centralWidget().restore_preferences(State.settings)
         geometry = setting_value(State.settings, "Window/geometry", QtCore.QByteArray())
         if not self.restoreGeometry(geometry):
@@ -174,9 +197,8 @@ class App(QtWidgets.QMainWindow):
         self.centralWidget().restore_content(load_snapshot())
 
     def closeEvent(self, event):
-        State.is_measuring = False
         main = self.centralWidget()
-        thermostat_ready = main.thermostat_widget.shutdown()
+        thermostat_ready = main.shutdown()
         # Keep the event loop alive until serial cleanup, exports and other workers finish.
         if not thermostat_ready or any(thread.isRunning() for thread in self.findChildren(QtCore.QThread)):
             event.ignore()
@@ -189,4 +211,5 @@ class App(QtWidgets.QMainWindow):
         if not self.update_controller.launch_pending():
             event.ignore()
             return
+        release_serial_port(State.connection().get("serial_port"))
         event.accept()

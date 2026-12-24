@@ -9,11 +9,15 @@ from unittest.mock import patch
 
 import serial
 
+from api.serial_adapter import hold_serial_port, release_serial_port
 from api.thermostat import RunningStats, ThermostatConfig, ThermostatSession, parse_temperature
 
 
 class FakeSerial:
-    def __init__(self, port, baudrate, timeout, write_timeout, readings=(), probe=True, disconnect=False):
+    def __init__(
+        self, port, baudrate, timeout, write_timeout, exclusive=True, readings=(), probe=True, disconnect=False
+    ):
+        assert exclusive  # Another program or our ESP32 link must not open the heater port too.
         self.port = port
         self.commands = []
         self.pending = bytearray()
@@ -156,6 +160,27 @@ class ThermostatTests(unittest.TestCase):
         self.assertEqual(result["count"], 1)
         self.assertEqual(devices[0].commands, [b"M105\n"])
         self.assertTrue(all(d.closed for d in devices))
+
+    def test_port_of_the_esp32_is_never_opened(self):
+        ports = [SimpleNamespace(device=name, description="CP2102") for name in ("esp-usb", "marlin")]
+        opened, messages = [], []
+
+        def factory(port, *args, **kwargs):
+            opened.append(port)
+            raise serial.SerialException("no device")
+
+        hold_serial_port("esp-usb")
+        self.addCleanup(release_serial_port, "esp-usb")
+        for port, expected in (("", ["marlin"]), ("esp-usb", [])):
+            with self.subTest(port=port):
+                opened.clear()
+                session = ThermostatSession(ThermostatConfig(port=port))
+                with patch("api.thermostat.list_ports.comports", return_value=ports), patch(
+                    "api.thermostat.serial.Serial", side_effect=factory
+                ):
+                    self.assertIsNone(session._connect(lambda *args: None, messages.append))
+                self.assertEqual(opened, expected)
+        self.assertIn("esp-usb: порт занят подключением ESP32", messages)
 
     def test_stop_interrupts_reconnect_wait(self):
         with tempfile.TemporaryDirectory() as directory:

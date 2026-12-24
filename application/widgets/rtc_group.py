@@ -17,7 +17,7 @@ class RtcThread(QtCore.QThread):
         super().__init__(parent)
         self.action = action
         self.value = value
-        self.connection = dict(host=State.host, port=State.port, adapter=State.adapter)
+        self.connection = State.connection()
 
     def run(self):
         try:

@@ -1,20 +1,20 @@
 #pragma once
-#include "application/daq_service.h"
+#include "transport/api.h"
 #include "esp_http_server.h"
 #include "freertos/queue.h"
 
 namespace transport {
 class HttpApi {
 public:
-    explicit HttpApi(application::DaqService &service) : service_(service) {}
-    void start();
+    explicit HttpApi(Api &api) : api_(api) {}
+    daq::Result start(int port);
 private:
     struct Work;
-    application::DaqService &service_;
+    Api &api_;
     httpd_handle_t server_ = nullptr;
     QueueHandle_t queue_ = nullptr;
     static esp_err_t accept(httpd_req_t *request);
     static void worker(void *context);
-    void dispatch(Work &work);
+    bool serve(Work &work, bool close); // False: the connection cannot carry another request.
 };
 }

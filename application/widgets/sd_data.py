@@ -26,7 +26,11 @@ def format_file_size(size):
 
 
 def sd_connection():
-    return {"host": State.host, "port": str(State.port), "adapter": State.adapter}
+    """Identify the device whose file list is shown."""
+    connection = State.connection()
+    if "port" in connection:
+        connection["port"] = str(connection["port"])  # Saved settings return a number or a string.
+    return connection
 
 
 class DeleteThread(QThread):
@@ -34,11 +38,12 @@ class DeleteThread(QThread):
 
     def __init__(self, file: str, parent):
         self.file = file
+        self.connection = sd_connection()
         super().__init__(parent)
 
     def run(self):
         try:
-            with EspAdc(host=State.host, port=State.port, adapter=State.adapter) as daq:
+            with EspAdc(**self.connection) as daq:
                 response = daq.delete_file(self.file)
                 log_type = "error" if "Error" in response else "info"
                 self.log.emit({"type": log_type, "msg": response})
@@ -48,17 +53,18 @@ class DeleteThread(QThread):
 
 class DownloadThread(QThread):
     log = pyqtSignal(dict)
-    progress = pyqtSignal(int, int)  # downloaded, total
+    progress = pyqtSignal(object, object)  # downloaded, total; a Qt int cannot hold 2 GB
 
     def __init__(self, file: str, target_dir: str, parent):
         self.file = file
         self.target_dir = target_dir
+        self.connection = sd_connection()
         self.cancelled = threading.Event()
         super().__init__(parent)
 
     def run(self):
         try:
-            with EspAdc(host=State.host, port=State.port, adapter=State.adapter) as daq:
+            with EspAdc(**self.connection) as daq:
                 target_path = os.path.join(self.target_dir, os.path.basename(self.file))
                 self.log.emit({"type": "info", "msg": f"Downloading to {target_path}"})
                 ok, response = daq.download_file(
@@ -108,6 +114,7 @@ class SdData(QtWidgets.QWidget, LogMixin):
         self.file_rows = []
         self._file_snapshot = None
         self.thread_get_files = None
+        self.busy_files = set()
         layout = QtWidgets.QVBoxLayout()
 
         hlayout_buttons = QtWidgets.QHBoxLayout()
@@ -169,6 +176,13 @@ class SdData(QtWidgets.QWidget, LogMixin):
             return self._file_snapshot
         return None
 
+    @pyqtSlot()
+    def connection_changed(self):
+        # Buttons of another device's files must not act on the new one.
+        if self._file_snapshot and self._file_snapshot["connection"] != sd_connection():
+            self._file_snapshot = None
+            self.set_files_list([])
+
     def restore_listing(self, snapshot):
         if not isinstance(snapshot, dict) or snapshot.get("connection") != sd_connection():
             return
@@ -202,13 +216,11 @@ class SdData(QtWidgets.QWidget, LogMixin):
             ):
                 continue
             btn_download = QtWidgets.QPushButton("Download", self)
-            btn_download.clicked.connect(partial(self.download_file, file, i))
-            btn_download.setEnabled(not cached)
-            setattr(self, f"btn_download_{i}", btn_download)
+            btn_download.clicked.connect(partial(self.download_file, file))
+            btn_download.setEnabled(not cached and file not in self.busy_files)
             btn_delete = QtWidgets.QPushButton("Delete", self)
-            btn_delete.clicked.connect(partial(self.delete_file, file, i))
-            btn_delete.setEnabled(not cached)
-            setattr(self, f"btn_delete_{i}", btn_delete)
+            btn_delete.clicked.connect(partial(self.delete_file, file))
+            btn_delete.setEnabled(not cached and file not in self.busy_files)
             label = QtWidgets.QLabel(f"{file} ({format_file_size(size)})", self)
             label.setTextFormat(Qt.PlainText)
             self.glayout_files.addWidget(label, i, 0)
@@ -226,12 +238,22 @@ class SdData(QtWidgets.QWidget, LogMixin):
             for widget in widgets:
                 widget.setVisible(visible)
 
-    def download_file(self, file: str, ind: int):
+    def _set_file_busy(self, file: str, busy: bool):
+        # The list can be refreshed during the operation, so find the current buttons.
+        if busy:
+            self.busy_files.add(file)
+        else:
+            self.busy_files.discard(file)
+        for name, (_, *buttons) in self.file_rows:
+            if name == file:
+                for button in buttons:
+                    button.setEnabled(not busy and self.cached_notice.isHidden())
+
+    def download_file(self, file: str):
         target_dir = QtWidgets.QFileDialog.getExistingDirectory(self, "Select folder to save")
-        if not target_dir:
+        if not target_dir or file in self.busy_files:
             return
-        self.thread_download = DownloadThread(parent=self, file=file, target_dir=target_dir)
-        btn_download = getattr(self, f"btn_download_{ind}")
+        thread = DownloadThread(parent=self, file=file, target_dir=target_dir)
         progress_dialog = QtWidgets.QProgressDialog(f"Downloading {file}...", "Cancel", 0, 100, self)
         progress_dialog.setWindowTitle("Download")
         progress_dialog.setAutoClose(True)
@@ -249,15 +271,20 @@ class SdData(QtWidgets.QWidget, LogMixin):
                 f"{file}: {percent}% ({format_file_size(downloaded)} / {format_file_size(total)})"
             )
 
-        progress_dialog.canceled.connect(self.thread_download.cancel)
-        self.thread_download.progress.connect(on_progress)
-        self.thread_download.finished.connect(progress_dialog.close)
-        self.thread_download.finished.connect(lambda: btn_download.setEnabled(True))
-        self.thread_download.log.connect(self.set_log)
-        self.thread_download.start()
-        btn_download.setEnabled(False)
+        def on_finished():
+            progress_dialog.close()
+            progress_dialog.deleteLater()
+            self._set_file_busy(file, False)
+            thread.deleteLater()
 
-    def delete_file(self, file: str, ind: int):
+        progress_dialog.canceled.connect(thread.cancel)
+        thread.progress.connect(on_progress)
+        thread.finished.connect(on_finished)
+        thread.log.connect(self.set_log)
+        self._set_file_busy(file, True)
+        thread.start()
+
+    def delete_file(self, file: str):
         dlg = QtWidgets.QMessageBox(self)
         dlg.setWindowTitle("Deleting file")
         dlg.setText(f"Аre you sure you want to delete file {file}")
@@ -265,13 +292,19 @@ class SdData(QtWidgets.QWidget, LogMixin):
         dlg.setIcon(QtWidgets.QMessageBox.Icon.Question)
         button = dlg.exec()
 
-        if button == QtWidgets.QMessageBox.StandardButton.Yes:
-            self.thread_delete = DeleteThread(parent=self, file=file)
-            btn_delete = getattr(self, f"btn_delete_{ind}")
-            self.thread_delete.finished.connect(lambda: btn_delete.setEnabled(True))
-            self.thread_delete.finished.connect(self.get_files)
-            self.thread_delete.log.connect(self.set_log)
-            self.thread_delete.start()
-            btn_delete.setEnabled(False)
-        else:
-            return
+        if button == QtWidgets.QMessageBox.StandardButton.Yes and file not in self.busy_files:
+            thread = DeleteThread(parent=self, file=file)
+
+            def on_finished():
+                self._set_file_busy(file, False)
+                thread.deleteLater()
+                self.get_files()
+
+            thread.finished.connect(on_finished)
+            thread.log.connect(self.set_log)
+            self._set_file_busy(file, True)
+            thread.start()
+
+    def shutdown(self):
+        for thread in self.findChildren(DownloadThread):
+            thread.cancel()

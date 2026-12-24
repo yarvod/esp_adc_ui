@@ -6,6 +6,7 @@
 #include "esp_log.h"
 
 namespace hardware {
+constexpr int64_t PROBE_INTERVAL_US = 250000;
 bool Adc::configure_bus() {
     i2c_config_t config{};
     config.mode = I2C_MODE_MASTER;
@@ -47,6 +48,8 @@ bool Adc::read_channel(int channel, int16_t &value) {
     const uint16_t config = 0x8000 | ((0x04 + channel) << 12) | (gain_.load() << 9) | 0x0100 | (7 << 5) | 3;
     const uint8_t data[] = {1, static_cast<uint8_t>(config >> 8), static_cast<uint8_t>(config)};
     if (i2c_master_write_to_device(I2C_NUM_0, board::ADC_ADDRESS, data, sizeof(data), pdMS_TO_TICKS(20)) != ESP_OK) return false;
+    // One conversion at 860 SPS takes 1.16 ms. Asking earlier only occupies the bus.
+    esp_rom_delay_us(1000);
     const int64_t deadline = esp_timer_get_time() + 20000;
     do {
         uint16_t state;
@@ -57,7 +60,7 @@ bool Adc::read_channel(int channel, int16_t &value) {
             value = static_cast<int16_t>(raw);
             return true;
         }
-        esp_rom_delay_us(1000);
+        esp_rom_delay_us(200);
     } while (esp_timer_get_time() < deadline);
     return false;
 }
@@ -66,16 +69,17 @@ daq::Result Adc::read(std::array<float, 3> &values) {
     platform::Lock lock(mutex_);
     if (!ready_) {
         if (esp_timer_get_time() < next_probe_us_) return daq::failure(daq::Error::NotReady, "ADS1115 unavailable");
-        next_probe_us_ = esp_timer_get_time() + 1000000;
+        next_probe_us_ = esp_timer_get_time() + PROBE_INTERVAL_US;
         if (bus_ready_) { i2c_driver_delete(I2C_NUM_0); bus_ready_ = false; }
         if (!configure_bus() || !probe()) return daq::failure(daq::Error::NotReady, "ADS1115 unavailable");
     }
     static const float ranges[] = {6144, 4096, 2048, 1024, 512, 256};
     for (int channel = 0; channel < 3; ++channel) {
         int16_t raw;
-        if (!read_channel(channel, raw)) {
+        // Repeat once: a single disturbed I2C transfer does not mean that the converter is gone.
+        if (!read_channel(channel, raw) && !read_channel(channel, raw)) {
             ready_ = false;
-            next_probe_us_ = esp_timer_get_time() + 1000000;
+            next_probe_us_ = esp_timer_get_time() + PROBE_INTERVAL_US;
             return daq::failure(daq::Error::Io, "ADS1115 conversion failed");
         }
         values[channel] = raw * ranges[gain_] / 32768.0f;

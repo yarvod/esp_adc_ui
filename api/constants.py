@@ -2,10 +2,13 @@ from typing import Literal
 
 
 HTTP = "HTTP"
+SERIAL = "USB"
+SERIAL_BAUDRATE = 460800
 DEVICE_MAC = "68:09:47:9f:21:2c"
 DEVICE_AP_MAC = "68:09:47:9f:21:2d"
 ADAPTERS = {
     HTTP: "api.HttpAdapter",
+    SERIAL: "api.SerialAdapter",
 }
 
 GAIN_TYPES = Literal[0, 1, 2, 3, 4, 5]

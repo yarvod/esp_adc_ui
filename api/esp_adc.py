@@ -10,10 +10,12 @@ from api.exceptions import DeviceApiError
 
 
 class EspAdc(BaseInstrument):
-    """Device operations, independent of UI and HTTP connection lifetime."""
+    """Device operations, independent of UI and of the connection (HTTP or USB)."""
 
-    def __init__(self, host="192.168.4.1", port=80, adapter=HTTP, **kwargs):
-        super().__init__(host=host, port=port, adapter=adapter, **kwargs)
+    def __init__(self, host="192.168.4.1", port=80, adapter=HTTP, serial_port="", timeout=None, **kwargs):
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        super().__init__(host=host, port=port, adapter=adapter, serial_port=serial_port, **kwargs)
 
     def _request(self, method, path, body=None):
         if self.adapter is None:
@@ -23,7 +25,7 @@ class EspAdc(BaseInstrument):
     def get_status(self):
         result = self._request("GET", routes.STATUS)
         if result.get("device") != "esp_adc" or result.get("api_version") != 1:
-            raise DeviceApiError("Устройство не поддерживает HTTP API v1. Обновите прошивку ESP32.")
+            raise DeviceApiError("Устройство не поддерживает API v1. Обновите прошивку ESP32.")
         return result
 
     def read_sample(self):
@@ -93,8 +95,12 @@ class EspAdc(BaseInstrument):
         result = self._request("POST", routes.STOP, {})
         return f"Recording stopped in {result['filename']}"
 
+    def get_recording(self) -> dict:
+        """Keys: recording, filename, error; firmware 1.1.2 adds written and dropped (points)."""
+        return self._request("GET", routes.RECORDING)
+
     def check_recording_status(self):
-        result = self._request("GET", routes.RECORDING)
+        result = self.get_recording()
         if result.get("error"):
             return f"Error: {result['error']}"
         return f"Recording to {result['filename']}" if result["recording"] else "Not recording"

@@ -3,7 +3,14 @@ import platform
 import re
 import socket
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
+
+
+PING_WORKERS = 100
+MAX_ADDRESSES = 1024
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # The Windows app has no console of its own.
+ARP_ENTRY = re.compile(r"(\d+(?:\.\d+){3})\)?\s+(?:at\s+)?((?:[0-9a-f]{1,2}[:-]){5}[0-9a-f]{1,2})\b", re.IGNORECASE)
 
 
 def import_class(path: str):
@@ -14,24 +21,27 @@ def import_class(path: str):
 
 
 def _normalize_mac(mac: str) -> str:
-    return re.sub(r"[^0-9a-f]", "", mac.lower())
+    # macOS omits leading zeros: 68:9:47:9f:21:2c.
+    return "".join(octet.zfill(2) for octet in re.split(r"[^0-9a-f]+", mac.strip().lower()))
 
 
-def _ping(ip: str) -> None:
-    system = platform.system().lower()
+def _ping(ip: str) -> bool:
+    # The timeout is in milliseconds, except on Linux.
+    options = {"windows": ["-n", "1", "-w", "1000"], "darwin": ["-c", "1", "-W", "1000"]}
+    command = ["ping", *options.get(platform.system().lower(), ["-c", "1", "-W", "1"]), ip]
     try:
-        if system == "windows":
-            subprocess.run(["ping", "-n", "1", "-w", "200", ip], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        else:
-            subprocess.run(["ping", "-c", "1", "-W", "1", ip], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except Exception:
-        pass
+        result = subprocess.run(
+            command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, creationflags=NO_WINDOW
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def _read_arp() -> str:
     system = platform.system().lower()
     cmd = ["arp", "-a"] if system == "windows" else ["arp", "-an"]
-    return subprocess.check_output(cmd, text=True, encoding="utf-8", errors="ignore")
+    return subprocess.check_output(cmd, text=True, encoding="utf-8", errors="ignore", creationflags=NO_WINDOW)
 
 
 def _get_local_network() -> Optional[ipaddress.IPv4Network]:
@@ -40,7 +50,9 @@ def _get_local_network() -> Optional[ipaddress.IPv4Network]:
         ip = None
         netmask = None
         if system == "windows":
-            output = subprocess.check_output(["ipconfig"], text=True, encoding="utf-8", errors="ignore")
+            output = subprocess.check_output(
+                ["ipconfig"], text=True, encoding="utf-8", errors="ignore", creationflags=NO_WINDOW
+            )
             for line in output.splitlines():
                 line = line.strip()
                 if "IPv4 Address" in line or "IPv4-адрес" in line:
@@ -91,10 +103,10 @@ def _get_local_network() -> Optional[ipaddress.IPv4Network]:
                 pass
         if not ip or not netmask:
             return None
-        ip_int = int(ipaddress.IPv4Address(ip))
-        mask_int = int(ipaddress.IPv4Address(netmask))
-        network_int = ip_int & mask_int
-        return ipaddress.IPv4Network((network_int, mask_int), strict=False)
+        network = ipaddress.IPv4Network(f"{ip}/{netmask}", strict=False)
+        if network.num_addresses > MAX_ADDRESSES:  # Only the neighbourhood of this computer.
+            network = ipaddress.IPv4Network(f"{ip}/22", strict=False)
+        return network
     except Exception:
         return None
 
@@ -108,16 +120,10 @@ def find_ip_by_mac(target_mac: str) -> Optional[str]:
     if not net:
         return None
 
-    for ip in net.hosts():
-        _ping(str(ip))
+    hosts = [str(ip) for ip in net.hosts()]
+    with ThreadPoolExecutor(max_workers=PING_WORKERS) as pool:
+        answered = {ip for ip, alive in zip(hosts, pool.map(_ping, hosts)) if alive}
 
-    arp_output = _read_arp()
-    for line in arp_output.splitlines():
-        line = line.strip()
-        m = re.search(r"\((?P<ip>\d+\.\d+\.\d+\.\d+)\)\s+at\s+(?P<mac>[0-9a-f:]{17})", line, re.IGNORECASE)
-        if m and _normalize_mac(m.group("mac")) == target:
-            return m.group("ip")
-        m2 = re.search(r"(?P<ip>\d+\.\d+\.\d+\.\d+)\s+(?P<mac>([0-9a-f]{2}-){5}[0-9a-f]{2})", line, re.IGNORECASE)
-        if m2 and _normalize_mac(m2.group("mac")) == target:
-            return m2.group("ip")
-    return None
+    found = [ip for ip, mac in ARP_ENTRY.findall(_read_arp()) if _normalize_mac(mac) == target]
+    # The table can still hold a previous address of the device.
+    return next((ip for ip in found if ip in answered), found[0] if found else None)

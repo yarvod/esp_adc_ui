@@ -1,4 +1,6 @@
 #pragma once
+#include <cstdint>
+#include <cstring>
 #include <string>
 
 namespace protocol {
@@ -21,6 +23,23 @@ inline Route route(const std::string &path) {
     if (path == "/api/v1/sd/mount") return Route::Mount;
     if (path == "/api/v1/sd/unmount") return Route::Unmount;
     return Route::Unknown;
+}
+// Reads a non-negative integer from "path?key=1&other=2". False means a malformed value.
+inline bool query_number(const std::string &target, const char *key, uint64_t fallback, uint64_t &value) {
+    value = fallback;
+    size_t position = target.find('?');
+    while (position != std::string::npos) {
+        const size_t start = position + 1, end = target.find('&', start);
+        const std::string item = target.substr(start, end == std::string::npos ? end : end - start);
+        position = end;
+        if (item.compare(0, strlen(key), key) != 0 || item[strlen(key)] != '=') continue;
+        const std::string digits = item.substr(strlen(key) + 1);
+        if (digits.empty() || digits.size() > 15 || digits.find_first_not_of("0123456789") != std::string::npos) return false;
+        value = 0;
+        for (char digit : digits) value = value * 10 + (digit - '0');
+        return true;
+    }
+    return true;
 }
 inline const char *allowed(Route route) {
     switch (route) {

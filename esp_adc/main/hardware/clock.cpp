@@ -21,7 +21,15 @@ void Clock::initialize() {
 void Clock::poll(void *context) {
     auto &self = *static_cast<Clock *>(context);
     while (true) {
-        { platform::Lock lock(self.mutex_); self.clock_.refresh(self.monotonic_ms()); }
+        {
+            // The bus transfer takes about a millisecond; timestamps must not wait for it.
+            platform::Lock device(self.device_mutex_);
+            rtc::Calendar value;
+            const uint64_t started = self.monotonic_ms();
+            const bool valid = self.device_.read(value);
+            platform::Lock lock(self.mutex_);
+            self.clock_.observe(valid, valid ? rtc::epoch_seconds(value) : 0, started, self.monotonic_ms());
+        }
         vTaskDelay(pdMS_TO_TICKS(self.poll_interval_ms_.load()));
     }
 }
@@ -32,6 +40,7 @@ uint64_t Clock::timestamp_ms() {
 daq::Result Clock::set_utc(const std::string &utc) {
     rtc::Calendar value;
     if (!rtc::parse(utc.c_str(), value)) return daq::failure(daq::Error::InvalidArgument, "UTC must be YYYY-MM-DDTHH:MM:SS, years 2000..2099");
+    platform::Lock device(device_mutex_);
     platform::Lock lock(mutex_);
     if (!clock_.set(value, monotonic_ms())) return daq::failure(daq::Error::Io, "DS1302 write verification failed");
     return {};

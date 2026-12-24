@@ -12,6 +12,8 @@ from pathlib import Path
 import serial
 from serial.tools import list_ports
 
+from api.serial_adapter import serial_port_in_use
+
 
 NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)"
 TEMPERATURE = re.compile(rf"(?:^|\s)T(?:0)?:\s*({NUMBER})(?![\w.]).*?\bB:\s*({NUMBER})(?![\w.])")
@@ -141,9 +143,14 @@ class ThermostatSession:
         for port in ports:
             if self.stop_event.is_set():
                 break
+            if serial_port_in_use(port):
+                on_log(f"{port}: порт занят подключением ESP32")
+                continue
             on_status(f"Проверка {port}…", False)
             try:
-                self.connection = serial.Serial(port, self.config.baudrate, timeout=0.2, write_timeout=0.5)
+                self.connection = serial.Serial(
+                    port, self.config.baudrate, timeout=0.2, write_timeout=0.5, exclusive=True
+                )
                 if self.stop_event.wait(self.BOOT_DELAY):
                     self._disconnect(on_log)
                     return None

@@ -37,11 +37,23 @@ inline Result validate_wifi(const WifiSettings &settings) {
 struct NetworkInfo {
     bool sta_enabled = false, sta_connected = false, ap_enabled = false;
     std::string sta_ip, ap_ip, sta_mac, ap_mac, ap_ssid;
+    bool radio_off = false;        // Disabled after repeated brownout resets.
+    float tx_power_dbm = 0;
+    int rssi = 0, last_disconnect_reason = 0;
+    uint32_t disconnects = 0;
+};
+struct SystemInfo {
+    uint64_t uptime_ms = 0;
+    std::string reset_reason;
+    uint32_t brownouts = 0;        // Since power-on.
+    uint32_t free_heap = 0, min_free_heap = 0;
 };
 struct RecordingStatus {
     bool active = false;
     std::string filename;
-    std::string error;
+    std::string error;             // Also set while a recording is paused or retries the card.
+    uint64_t written = 0;          // Points stored on the card since start or resume.
+    uint64_t dropped = 0;          // Points lost because the card stayed unavailable.
 };
 struct Status {
     std::string ip;

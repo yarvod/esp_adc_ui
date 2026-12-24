@@ -1,12 +1,15 @@
+from collections import deque
 from typing import List, Dict
 
-from PyQt5 import QtWidgets
+from PyQt5 import QtCore, QtWidgets
 import pyqtgraph as pg
 
 from store.state import State
 
 
 class PlotWidget(QtWidgets.QWidget):
+    REDRAW_INTERVAL_MS = 50
+    MAX_SYMBOLS = 500
     colors = [
         "#1f77b4",
         "#ff7f0e",
@@ -23,6 +26,12 @@ class PlotWidget(QtWidgets.QWidget):
     def __init__(self, parent):
         super().__init__(parent)
         layout = QtWidgets.QVBoxLayout(self)
+
+        self.buffers = {}
+        self.redraw_timer = QtCore.QTimer(self)
+        self.redraw_timer.setSingleShot(True)
+        self.redraw_timer.setInterval(self.REDRAW_INTERVAL_MS)
+        self.redraw_timer.timeout.connect(self.redraw)
 
         self.plot = pg.PlotWidget(self)
         self.prepare_plot()
@@ -41,6 +50,8 @@ class PlotWidget(QtWidgets.QWidget):
         self.plot.showGrid(x=True, y=True)
 
     def clear(self):
+        self.redraw_timer.stop()
+        self.buffers.clear()
         self.plot.clear()
 
     def get_plot_items(self):
@@ -48,22 +59,25 @@ class PlotWidget(QtWidgets.QWidget):
         return {item.name(): item for item in plot_item.items}
 
     def add_plots(self, data: List[Dict]):
-        items = self.get_plot_items()
         for dat in data:
-            graph_id = f"AI{dat['channel']}"
-            if items.get(graph_id):
-                item = items.get(graph_id)
-                x_data = list(item.xData)
-                x_data.append(dat["time"])
-                y_data = list(item.yData)
-                y_data.append(dat["voltage"])
-                if len(x_data) > State.plot_window:
-                    del x_data[0]
-                    del y_data[0]
-                item.setData(x_data, y_data)
-                continue
+            points = self.buffers.get(dat["channel"])
+            if points is None or points.maxlen != State.plot_window:
+                # The window can be changed while the monitor is running.
+                points = self.buffers[dat["channel"]] = deque(points or (), maxlen=State.plot_window)
+            points.append((dat["time"], dat["voltage"]))
+        # Points only mark the plot as outdated: drawing is limited to 20 frames per second.
+        if not self.redraw_timer.isActive():
+            self.redraw_timer.start()
 
-            pen = pg.mkPen(color=self.colors[dat["channel"] - 1], width=2)
-            self.plot.plot(
-                [dat["time"]], [dat["voltage"]], name=f"{graph_id}", pen=pen, symbolSize=6, symbolBrush=pen.color()
-            )
+    def redraw(self):
+        items = self.get_plot_items()
+        for channel, points in self.buffers.items():
+            graph_id = f"AI{channel}"
+            item = items.get(graph_id)
+            if item is None:
+                pen = pg.mkPen(color=self.colors[channel - 1], width=2)
+                item = self.plot.plot(name=graph_id, pen=pen, symbolSize=6, symbolBrush=pen.color())
+            symbol = "o" if len(points) <= self.MAX_SYMBOLS else None
+            if item.opts["symbol"] != symbol:
+                item.setSymbol(symbol)
+            item.setData(*zip(*points))

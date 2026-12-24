@@ -1,16 +1,21 @@
 #include "hardware/network.h"
 #include "board_config.h"
+#include "domain/radio_power.h"
+#include "domain/wifi_policy.h"
+#include "esp_attr.h"
 #include "esp_event.h"
-#include "esp_wifi.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_system.h"
-#include "esp_mac.h"
-#include "freertos/event_groups.h"
+#include "esp_timer.h"
+#include "esp_wifi.h"
+#include "freertos/queue.h"
 #include "freertos/task.h"
-#include "nvs_flash.h"
-#include <cstring>
+#include "nvs.h"
 #include <atomic>
+#include <cstring>
 #if __has_include("wifi_config.local.h")
 #include "wifi_config.local.h"
 #define DAQ_LOCAL_WIFI_CONFIG 1
@@ -18,14 +23,25 @@
 
 namespace hardware {
 using WifiSettings = daq::WifiSettings;
+using Policy = daq::WifiPolicy;
 static const char *TAG = "network";
-static EventGroupHandle_t wifi_event_group;
-constexpr EventBits_t WIFI_CONNECTED_BIT = BIT0;
-constexpr EventBits_t WIFI_AP_READY_BIT = BIT1;
-static std::atomic<bool> station_enabled{false};
+static RTC_NOINIT_ATTR daq::RadioPower radio_power;
 static esp_netif_t *ap_netif = nullptr;
 static esp_netif_t *sta_netif = nullptr;
-static std::string wifi_mode = "own";
+
+enum class Signal : uint8_t { Started, Associated, Disconnected, GotIp, LostIp };
+static QueueHandle_t signals = nullptr;
+static std::atomic<bool> sta_online{false}, ap_active{false};
+static std::atomic<uint32_t> disconnects{0};
+static std::atomic<int> last_reason{0};
+
+static uint32_t now_ms() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
+// Wi-Fi problems must not reboot the device: measurements, SD recording and USB keep working.
+static bool succeeded(esp_err_t err, const char *action) {
+    if (err != ESP_OK) ESP_LOGE(TAG, "%s: %s", action, esp_err_to_name(err));
+    return err == ESP_OK;
+}
+#define TRY_WIFI(call) do { if (!succeeded((call), #call)) return false; } while (0)
 static std::string ip_to_string(const esp_netif_ip_info_t &ip) {
     char text[16];
     snprintf(text, sizeof(text), IPSTR, IP2STR(&ip.ip));
@@ -72,108 +88,137 @@ static void apply_local_settings(WifiSettings &settings) {
     nvs_close(handle);
 }
 #endif
-static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data) {
-    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
-        if (station_enabled) esp_wifi_connect();
-    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
-        auto *event = static_cast<wifi_event_sta_disconnected_t *>(event_data);
-        ESP_LOGW(TAG, "Router disconnected: reason %u", static_cast<unsigned>(event->reason));
-        xEventGroupClearBits(wifi_event_group, WIFI_CONNECTED_BIT);
-        if (station_enabled) esp_wifi_connect();
-    } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
-        auto *event = static_cast<ip_event_got_ip_t *>(event_data);
+static void wifi_event_handler(void *, esp_event_base_t base, int32_t id, void *data) {
+    Signal signal;
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) signal = Signal::Started;
+    else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) signal = Signal::Associated;
+    else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        last_reason = static_cast<wifi_event_sta_disconnected_t *>(data)->reason;
+        ++disconnects;
+        sta_online = false;
+        signal = Signal::Disconnected;
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        const auto *event = static_cast<ip_event_got_ip_t *>(data);
         ESP_LOGI(TAG, "Got IP: " IPSTR, IP2STR(&event->ip_info.ip));
-        xEventGroupSetBits(wifi_event_group, WIFI_CONNECTED_BIT);
-    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_AP_START) {
-        xEventGroupSetBits(wifi_event_group, WIFI_AP_READY_BIT);
-    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_AP_STOP) {
-        xEventGroupClearBits(wifi_event_group, WIFI_AP_READY_BIT);
-    } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_LOST_IP) {
-        xEventGroupClearBits(wifi_event_group, WIFI_CONNECTED_BIT);
-    }
+        sta_online = true;
+        signal = Signal::GotIp;
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
+        sta_online = false;
+        signal = Signal::LostIp;
+    } else if (base == WIFI_EVENT && (id == WIFI_EVENT_AP_START || id == WIFI_EVENT_AP_STOP)) {
+        ap_active = id == WIFI_EVENT_AP_START;
+        return;
+    } else return;
+    // The supervisor owns every reconnect decision; the event task never blocks.
+    if (xQueueSend(signals, &signal, 0) != pdTRUE) ESP_LOGW(TAG, "Wi-Fi event queue full");
 }
-
-static void log_mac(const char *label, const uint8_t *mac) {
-    ESP_LOGI(TAG, "%s: %02x:%02x:%02x:%02x:%02x:%02x", label, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-}
-static void set_wifi_identity(wifi_mode_t active_mode) {
-    // Both interfaces retain their own native address in every operating mode.
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
-    ESP_ERROR_CHECK(esp_wifi_set_mac(WIFI_IF_STA, board::WIFI_STA_MAC));
-    ESP_ERROR_CHECK(esp_wifi_set_mac(WIFI_IF_AP, board::WIFI_AP_MAC));
-    ESP_ERROR_CHECK(esp_wifi_set_mode(active_mode));
-    uint8_t actual[6];
-    if (active_mode != WIFI_MODE_AP) {
-        ESP_ERROR_CHECK(esp_wifi_get_mac(WIFI_IF_STA, actual));
-        configASSERT(memcmp(actual, board::WIFI_STA_MAC, sizeof(actual)) == 0);
-        log_mac("Active STA MAC", actual);
-    }
-    if (active_mode != WIFI_MODE_STA) {
-        ESP_ERROR_CHECK(esp_wifi_get_mac(WIFI_IF_AP, actual));
-        configASSERT(memcmp(actual, board::WIFI_AP_MAC, sizeof(actual)) == 0);
-        log_mac("Active AP MAC", actual);
-    }
-}
-
-static void configure_ap(const std::string &ssid, const std::string &password) {
+static bool configure_ap(const std::string &ssid, const std::string &password) {
     wifi_config_t config{};
     memcpy(config.ap.ssid, ssid.data(), ssid.size());
     config.ap.ssid_len = static_cast<uint8_t>(ssid.size());
     if (password.empty()) config.ap.authmode = WIFI_AUTH_OPEN;
     else {
         memcpy(config.ap.password, password.data(), password.size());
-        config.ap.authmode = WIFI_AUTH_WPA_WPA2_PSK;
+        config.ap.authmode = WIFI_AUTH_WPA2_PSK;
     }
     config.ap.max_connection = 4;
     config.ap.channel = 1; // In AP+STA the driver follows the router's channel.
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &config));
+    TRY_WIFI(esp_wifi_set_config(WIFI_IF_AP, &config));
     ESP_LOGI(TAG, "AP SSID: %s", ssid.c_str());
+    return true;
 }
-static esp_err_t start_wifi(const WifiSettings &settings) {
-    wifi_mode = settings.mode;
+static bool configure_station(const WifiSettings &settings) {
+    wifi_config_t config{};
+    memcpy(config.sta.ssid, settings.ssid.data(), settings.ssid.size());
+    memcpy(config.sta.password, settings.password.data(), settings.password.size());
+    config.sta.threshold.authmode = settings.password.empty() ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
+    config.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
+    config.sta.pmf_cfg = { .capable = true, .required = false };
+    // With several access points of one network, join the strongest instead of the first one heard.
+    config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    config.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+    TRY_WIFI(esp_wifi_set_config(WIFI_IF_STA, &config));
+    return true;
+}
+static bool start_wifi(const WifiSettings &settings) {
     const bool use_sta = daq::wifi_station_enabled(settings.mode);
     const bool use_ap = daq::wifi_ap_enabled(settings.mode);
-    station_enabled = use_sta;
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
-    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
-    if (use_sta) sta_netif = esp_netif_create_default_wifi_sta();
-    if (use_ap) ap_netif = esp_netif_create_default_wifi_ap();
-    const wifi_mode_t mode = use_sta && use_ap ? WIFI_MODE_APSTA : use_sta ? WIFI_MODE_STA : WIFI_MODE_AP;
-    set_wifi_identity(mode);
+    wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
+    TRY_WIFI(esp_wifi_init(&init));
+    TRY_WIFI(esp_wifi_set_storage(WIFI_STORAGE_RAM));
+    // The AP interface is also created for a router-only setup, where it may become the fallback.
+    ap_netif = esp_netif_create_default_wifi_ap();
     if (use_sta) {
-        wifi_config_t config{};
-        memcpy(config.sta.ssid, settings.ssid.data(), settings.ssid.size());
-        memcpy(config.sta.password, settings.password.data(), settings.password.size());
-        config.sta.threshold.authmode = settings.password.empty() ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
-        config.sta.pmf_cfg = { .capable = true, .required = false };
-        ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &config));
+        sta_netif = esp_netif_create_default_wifi_sta();
+        succeeded(esp_netif_set_hostname(sta_netif, board::WIFI_HOSTNAME), "set hostname");
     }
-    if (use_ap) {
-        configure_ap(settings.mode == "both" ? board::WIFI_AP_SSID : settings.ssid,
-                     settings.mode == "both" ? board::WIFI_AP_PASSWORD : settings.password);
-    }
-    ESP_ERROR_CHECK(esp_wifi_start());
-    if (use_ap) {
-        // AP+STA becomes accessible through AP immediately; STA connects in background.
-        xEventGroupWaitBits(wifi_event_group, WIFI_AP_READY_BIT, pdFALSE, pdFALSE, pdMS_TO_TICKS(2000));
-    } else {
-        EventBits_t bits = xEventGroupWaitBits(wifi_event_group, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE,
-                                              pdMS_TO_TICKS(board::WIFI_TIMEOUT_MS));
-        if (!(bits & WIFI_CONNECTED_BIT)) {
-            ESP_LOGW(TAG, "STA unavailable; starting fallback AP '%s'", board::WIFI_AP_SSID);
-            station_enabled = false;
-            ESP_ERROR_CHECK(esp_wifi_stop());
-            wifi_mode = "own";
-            if (!ap_netif) ap_netif = esp_netif_create_default_wifi_ap();
-            set_wifi_identity(WIFI_MODE_AP);
-            configure_ap(board::WIFI_AP_SSID, board::WIFI_AP_PASSWORD);
-            ESP_ERROR_CHECK(esp_wifi_start());
-            xEventGroupWaitBits(wifi_event_group, WIFI_AP_READY_BIT, pdFALSE, pdFALSE, pdMS_TO_TICKS(2000));
+    TRY_WIFI(esp_wifi_set_mode(use_sta && use_ap ? WIFI_MODE_APSTA : use_sta ? WIFI_MODE_STA : WIFI_MODE_AP));
+    if (use_sta && !configure_station(settings)) return false;
+    if (use_ap && !configure_ap(settings.mode == "both" ? board::WIFI_AP_SSID : settings.ssid,
+                                settings.mode == "both" ? board::WIFI_AP_PASSWORD : settings.password)) return false;
+    // 20 MHz: longer range and fewer retransmissions in a crowded band; bandwidth is not needed here.
+    // Set it before the start: changing it later restarts the interfaces.
+    if (use_sta) succeeded(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20), "set STA bandwidth");
+    if (use_ap) succeeded(esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20), "set AP bandwidth");
+    TRY_WIFI(esp_wifi_start());
+    // Modem sleep adds up to hundreds of milliseconds to every request.
+    succeeded(esp_wifi_set_ps(WIFI_PS_NONE), "disable modem sleep");
+    succeeded(esp_wifi_set_max_tx_power(daq::radio_tx_power(radio_power)), "limit transmit power");
+    return true;
+}
+static unsigned access_point_clients() {
+    static wifi_sta_list_t list; // Used only by the supervisor task.
+    return ap_active && esp_wifi_ap_get_sta_list(&list) == ESP_OK ? list.num : 0;
+}
+static void supervise(void *context) {
+    auto &policy = *static_cast<Policy *>(context);
+    bool stable = false;
+    while (true) {
+        Signal signal;
+        if (xQueueReceive(signals, &signal, pdMS_TO_TICKS(200)) == pdTRUE) {
+            const uint32_t now = now_ms();
+            switch (signal) {
+                case Signal::Started: policy.started(now); break;
+                case Signal::Associated: policy.associated(now); break;
+                case Signal::GotIp: policy.online(now); break;
+                case Signal::LostIp: policy.address_lost(now); break;
+                case Signal::Disconnected:
+                    policy.disconnected(now);
+                    ESP_LOGW(TAG, "Router disconnected: reason %d, next attempt in %lu ms", last_reason.load(),
+                             static_cast<unsigned long>(policy.retry_delay(access_point_clients())));
+                    break;
+            }
+        }
+        const uint32_t now = now_ms();
+        if (!stable && now >= daq::RADIO_STABLE_MS) {
+            stable = true;
+            daq::radio_power_stable(radio_power);
+        }
+        switch (policy.poll(now, access_point_clients())) {
+            case Policy::Action::Connect: {
+                const esp_err_t result = esp_wifi_connect();
+                // ESP_ERR_WIFI_CONN: an attempt is already running; its event or the timeout follows.
+                if (result != ESP_ERR_WIFI_CONN && !succeeded(result, "connect to router")) policy.disconnected(now);
+                break;
+            }
+            case Policy::Action::Disconnect:
+                ESP_LOGW(TAG, "Router did not answer in time; reconnecting");
+                esp_wifi_disconnect();
+                break;
+            case Policy::Action::StartFallbackAp:
+                ESP_LOGW(TAG, "Router unavailable; starting fallback AP '%s', still trying the router", board::WIFI_AP_SSID);
+                if (succeeded(esp_wifi_set_mode(WIFI_MODE_APSTA), "start fallback AP")) {
+                    configure_ap(board::WIFI_AP_SSID, board::WIFI_AP_PASSWORD);
+                    succeeded(esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20), "set AP bandwidth");
+                } else policy.fallback_failed(now);
+                break;
+            case Policy::Action::StopFallbackAp:
+                ESP_LOGI(TAG, "Router connected; stopping fallback AP");
+                succeeded(esp_wifi_set_mode(WIFI_MODE_STA), "stop fallback AP");
+                break;
+            case Policy::Action::None: break;
         }
     }
-    return ESP_OK;
 }
 static std::string interface_ip(esp_netif_t *interface) {
     esp_netif_ip_info_t info{};
@@ -181,27 +226,16 @@ static std::string interface_ip(esp_netif_t *interface) {
         return ip_to_string(info);
     return "";
 }
-static std::string interface_mac(wifi_interface_t interface) {
+static std::string interface_mac(esp_mac_type_t type) {
     uint8_t mac[6];
-    if (esp_wifi_get_mac(interface, mac) != ESP_OK) return "";
+    if (esp_read_mac(mac, type) != ESP_OK) return "";
     char text[18];
     snprintf(text, sizeof(text), "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     return text;
 }
 
-
-void Network::initialize() {
-    esp_err_t err = nvs_flash_init();
-    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        err = nvs_flash_init();
-    }
-    ESP_ERROR_CHECK(err);
-    uint8_t native_sta[6], native_ap[6];
-    ESP_ERROR_CHECK(esp_read_mac(native_sta, ESP_MAC_WIFI_STA));
-    ESP_ERROR_CHECK(esp_read_mac(native_ap, ESP_MAC_WIFI_SOFTAP));
-    log_mac("Factory STA MAC", native_sta);
-    log_mac("Factory AP MAC", native_ap);
+void Network::load() {
+    platform::Lock lock(mutex_);
     settings_ = {"own", board::WIFI_AP_SSID, board::WIFI_AP_PASSWORD};
     nvs_handle_t handle;
     if (nvs_open("wifi-settings", NVS_READONLY, &handle) == ESP_OK) {
@@ -213,42 +247,84 @@ void Network::initialize() {
 #ifdef DAQ_LOCAL_WIFI_CONFIG
     apply_local_settings(settings_);
 #endif
-    wifi_event_group = xEventGroupCreate();
-    configASSERT(wifi_event_group);
-    ESP_ERROR_CHECK(esp_netif_init());
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
-    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event_handler, nullptr));
-    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, wifi_event_handler, nullptr));
     if (!daq::validate_wifi(settings_).ok()) settings_ = {"own", board::WIFI_AP_SSID, board::WIFI_AP_PASSWORD};
-    ESP_ERROR_CHECK(start_wifi(settings_));
-    if (settings_.mode != wifi_mode) settings_ = {"own", board::WIFI_AP_SSID, board::WIFI_AP_PASSWORD};
-    ESP_LOGI(TAG, "IP: %s", ip().c_str());
+    daq::radio_power_boot(radio_power, esp_reset_reason() == ESP_RST_BROWNOUT);
+    radio_off_ = !daq::radio_allowed(radio_power);
+}
+daq::Result Network::initialize() {
+    const auto failed = [](const char *what) { return daq::failure(daq::Error::Io, what); };
+    // The HTTP server needs the TCP/IP stack even if the radio stays off.
+    if (!succeeded(esp_netif_init(), "start TCP/IP") ||
+        !succeeded(esp_event_loop_create_default(), "start event loop")) return failed("TCP/IP stack unavailable");
+    if (radio_power.brownouts)
+        ESP_LOGE(TAG, "Supply voltage dropped %lu time(s): use a short USB cable, a 5 V / 1 A supply and a 470 uF capacitor",
+                 static_cast<unsigned long>(radio_power.brownouts));
+    if (radio_off_)
+        return failed("Wi-Fi is off after repeated supply voltage drops; use USB, fix the power supply and replug the board");
+
+    signals = xQueueCreate(16, sizeof(Signal));
+    if (!signals) return failed("No memory for Wi-Fi events");
+    if (!succeeded(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event_handler, nullptr), "subscribe to Wi-Fi") ||
+        !succeeded(esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, wifi_event_handler, nullptr), "subscribe to IP"))
+        return failed("Wi-Fi events unavailable");
+    static Policy policy(daq::wifi_station_enabled(settings_.mode), settings_.mode == "other");
+    if (!start_wifi(settings_)) return failed("Wi-Fi did not start");
+    ESP_LOGI(TAG, "Mode '%s', transmit power up to %.1f dBm", settings_.mode.c_str(), daq::radio_tx_power(radio_power) / 4.0);
+    if (xTaskCreatePinnedToCore(supervise, "wifi_supervisor", 4096, &policy, 5, nullptr, 0) != pdPASS)
+        return failed("No memory for the Wi-Fi supervisor");
+    return {};
 }
 std::string Network::ip() const {
-    const auto network = info();
-    if (!network.sta_ip.empty()) return network.sta_ip;
-    if (!network.ap_ip.empty()) return network.ap_ip;
-    return "0.0.0.0";
+    std::string address = sta_online ? interface_ip(sta_netif) : "";
+    if (address.empty() && ap_active) address = interface_ip(ap_netif);
+    return address.empty() ? "0.0.0.0" : address;
 }
 daq::NetworkInfo Network::info() const {
     daq::NetworkInfo result;
-    result.sta_enabled = daq::wifi_station_enabled(wifi_mode);
-    result.ap_enabled = daq::wifi_ap_enabled(wifi_mode);
-    result.sta_connected = result.sta_enabled && (xEventGroupGetBits(wifi_event_group) & WIFI_CONNECTED_BIT);
-    if (result.sta_enabled) {
-        result.sta_mac = interface_mac(WIFI_IF_STA);
-        if (result.sta_connected) result.sta_ip = interface_ip(sta_netif);
+    const auto configured = settings();
+    result.radio_off = radio_off_;
+    if (!radio_off_) result.tx_power_dbm = daq::radio_tx_power(radio_power) / 4.0f;
+    result.disconnects = disconnects;
+    result.last_disconnect_reason = last_reason;
+    result.sta_enabled = daq::wifi_station_enabled(configured.mode);
+    result.ap_enabled = ap_active;
+    result.sta_connected = sta_online;
+    if (result.sta_enabled) result.sta_mac = interface_mac(ESP_MAC_WIFI_STA);
+    if (result.sta_connected) {
+        result.sta_ip = interface_ip(sta_netif);
+        wifi_ap_record_t router{};
+        if (esp_wifi_sta_get_ap_info(&router) == ESP_OK) result.rssi = router.rssi;
     }
     if (result.ap_enabled) {
-        result.ap_mac = interface_mac(WIFI_IF_AP);
+        result.ap_mac = interface_mac(ESP_MAC_WIFI_SOFTAP);
         result.ap_ip = interface_ip(ap_netif);
-        result.ap_ssid = wifi_mode == "both" ? board::WIFI_AP_SSID : settings().ssid;
+        result.ap_ssid = configured.mode == "own" ? configured.ssid : board::WIFI_AP_SSID;
     }
     return result;
 }
 daq::WifiSettings Network::settings() const {
     platform::Lock lock(mutex_);
     return settings_;
+}
+static const char *reset_reason() {
+    switch (esp_reset_reason()) {
+        case ESP_RST_POWERON: return "power_on";
+        case ESP_RST_SW: return "software";
+        case ESP_RST_PANIC: return "panic";
+        case ESP_RST_INT_WDT: case ESP_RST_TASK_WDT: case ESP_RST_WDT: return "watchdog";
+        case ESP_RST_BROWNOUT: return "brownout";
+        case ESP_RST_EXT: return "external";
+        default: return "other";
+    }
+}
+daq::SystemInfo system_info() {
+    daq::SystemInfo result;
+    result.uptime_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
+    result.reset_reason = reset_reason();
+    result.brownouts = radio_power.brownouts;
+    result.free_heap = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    result.min_free_heap = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    return result;
 }
 static void restart_task(void *) {
     vTaskDelay(pdMS_TO_TICKS(1000));

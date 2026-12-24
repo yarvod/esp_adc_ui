@@ -41,9 +41,9 @@ const Case cases[] = {
     {"OPTIONS", "/api/v1/status", "", 204, 204},
 };
 
-bool request(const Case &test, std::string *out_body = nullptr) {
+int open_connection() {
     const int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (fd < 0) return false;
+    if (fd < 0) return -1;
     timeval timeout{5, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
@@ -51,33 +51,52 @@ bool request(const Case &test, std::string *out_body = nullptr) {
     address.sin_family = AF_INET;
     address.sin_port = htons(board::HTTP_PORT);
     inet_pton(AF_INET, host.c_str(), &address.sin_addr);
-    if (connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0) {
-        close(fd);
-        return false;
-    }
-    std::string wire = std::string(test.method) + " " + test.path +
-        " HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
-        std::to_string(strlen(test.body)) + "\r\n\r\n" + test.body;
+    if (connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0) return fd;
+    close(fd);
+    return -1;
+}
+bool send_request(int fd, const char *method, const std::string &path, const char *body, bool keep) {
+    const std::string wire = std::string(method) + " " + path + " HTTP/1.1\r\nHost: " + host +
+        (keep ? "" : "\r\nConnection: close") + "\r\nContent-Type: application/json\r\nContent-Length: " +
+        std::to_string(strlen(body)) + "\r\n\r\n" + body;
     size_t sent = 0;
     while (sent < wire.size()) {
-        int count = send(fd, wire.data() + sent, wire.size() - sent, 0);
-        if (count <= 0) { close(fd); return false; }
+        const int count = send(fd, wire.data() + sent, wire.size() - sent, 0);
+        if (count <= 0) return false;
         sent += count;
     }
+    return true;
+}
+// kept: a descriptor reused between calls (-1 at first); nullptr closes the connection every time.
+bool request(const Case &test, std::string *out_body = nullptr, int *kept = nullptr) {
+    const int fd = kept && *kept >= 0 ? *kept : open_connection();
+    if (fd < 0) return false;
+    if (kept) *kept = -1; // Restored below only after a complete response.
     std::string response;
-    char chunk[512];
-    int count;
-    while ((count = recv(fd, chunk, sizeof(chunk), 0)) > 0 && response.size() < 8192)
-        response.append(chunk, count);
-    close(fd);
+    size_t separator = std::string::npos;
+    unsigned length = 0;
+    int count = 0;
+    if (send_request(fd, test.method, test.path, test.body, kept != nullptr)) {
+        char chunk[512];
+        while (response.size() < 8192 && (count = recv(fd, chunk, sizeof(chunk), 0)) > 0) {
+            response.append(chunk, count);
+            if (!kept) continue; // The server must close the connection itself.
+            separator = response.find("\r\n\r\n");
+            const auto header = response.find("Content-Length: ");
+            if (separator != std::string::npos && header < separator &&
+                sscanf(response.c_str() + header, "Content-Length: %u", &length) == 1 &&
+                response.size() >= separator + 4 + length) break;
+        }
+    }
+    if (kept && count > 0) *kept = fd;
+    else close(fd);
     int status = 0;
     if (count < 0 || sscanf(response.c_str(), "HTTP/1.1 %d", &status) != 1 ||
         (status != test.expected && status != test.alternate)) return false;
-    const auto separator = response.find("\r\n\r\n");
+    separator = response.find("\r\n\r\n");
     if (separator == std::string::npos) return false;
     const std::string body = response.substr(separator + 4);
     const auto length_header = response.find("Content-Length: ");
-    unsigned length = 0;
     if (length_header == std::string::npos ||
         sscanf(response.c_str() + length_header, "Content-Length: %u", &length) != 1 || length != body.size()) return false;
     if (status == 204) return body.empty();
@@ -90,19 +109,60 @@ bool request(const Case &test, std::string *out_body = nullptr) {
     if (valid && out_body) *out_body = body;
     return valid;
 }
+// Reads the last bytes of an existing SD file through ?offset=, then uses the same connection again.
+void download_test() {
+    std::string body;
+    int fd = -1;
+    if (!request({"GET", "/api/v1/files", "", 200, 200}, &body, &fd)) {
+        if (fd >= 0) close(fd);
+        ESP_LOGW("http_test", "DOWNLOAD: skipped, no file list");
+        return;
+    }
+    cJSON *json = cJSON_Parse(body.c_str());
+    const auto *file = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(json, "files"), 0);
+    const char *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(file, "name"));
+    const double size = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(file, "size"));
+    if (!name || !(size > 0)) ESP_LOGW("http_test", "DOWNLOAD: skipped, no files");
+    else {
+        const double offset = size > 9000 ? size - 9000 : 0;
+        char path[96];
+        snprintf(path, sizeof(path), "/api/v1/files/%s?offset=%.0f", name, offset);
+        std::string response;
+        char chunk[512];
+        int count = 0;
+        if (send_request(fd, "GET", path, "", true))
+            while ((count = recv(fd, chunk, sizeof(chunk), 0)) > 0) {
+                response.append(chunk, count);
+                const auto separator = response.find("\r\n\r\n");
+                if (separator != std::string::npos && response.size() >= separator + 4 + size - offset) break;
+            }
+        const bool complete = count > 0 && response.compare(0, 12, "HTTP/1.1 200") == 0 &&
+            response.size() == response.find("\r\n\r\n") + 4 + size - offset &&
+            response.find("X-File-Offset: ") != std::string::npos;
+        const bool reused = count > 0 && request(cases[0], nullptr, &fd);
+        ESP_LOGI("http_test", "DOWNLOAD: %s, %u bytes on the wire, connection %s", complete ? "passed" : "FAILED",
+                 static_cast<unsigned>(response.size()), reused ? "reused" : "NOT REUSED");
+    }
+    cJSON_Delete(json);
+    if (fd >= 0) close(fd);
+}
 
 void client(void *arg) {
     const int id = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+    int kept = -1, reused = 0; // Client 0 keeps one connection, the others open a new one per request.
+    if (id == 0) download_test();
     for (int i = 0; i < REQUESTS; ++i) {
         const auto &test = cases[(i + id) % (sizeof(cases) / sizeof(cases[0]))];
-        if (request(test)) ++successes;
+        reused += kept >= 0;
+        if (request(test, nullptr, id == 0 ? &kept : nullptr)) ++successes;
         else {
             ++failures;
             ESP_LOGE("http_test", "Client %d request %d failed: %s %s", id, i, test.method, test.path);
         }
         vTaskDelay(pdMS_TO_TICKS(20));
     }
-    ESP_LOGI("http_test", "Client %d finished; stack free %u", id,
+    if (kept >= 0) close(kept);
+    ESP_LOGI("http_test", "Client %d finished; reused connection %d times; stack free %u", id, reused,
              static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
     if (++finished == CLIENTS) {
         ESP_LOGI("http_test", "RESULT: %d passed, %d failed; internal heap free=%u minimum=%u",
@@ -178,7 +238,7 @@ void config_test(void *) {
         ESP_LOGI("config_test", "NVS reboot test already completed");
     }
     for (int i = 0; i < CLIENTS; ++i)
-        configASSERT(xTaskCreate(client, "http_test", 4096, reinterpret_cast<void *>(i), 1, nullptr) == pdPASS);
+        configASSERT(xTaskCreate(client, "http_test", 5120, reinterpret_cast<void *>(i), 1, nullptr) == pdPASS);
     vTaskDelete(nullptr);
 }
 #endif
@@ -191,6 +251,6 @@ void start_http_smoke_test(const char *ip) {
     configASSERT(xTaskCreate(config_test, "config_test", 6144, nullptr, 1, nullptr) == pdPASS);
 #else
     for (int i = 0; i < CLIENTS; ++i)
-        configASSERT(xTaskCreate(client, "http_test", 4096, reinterpret_cast<void *>(i), 1, nullptr) == pdPASS);
+        configASSERT(xTaskCreate(client, "http_test", 5120, reinterpret_cast<void *>(i), 1, nullptr) == pdPASS);
 #endif
 }

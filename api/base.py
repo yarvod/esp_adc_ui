@@ -57,10 +57,10 @@ class BaseInstrument:
     def _set_adapter(self) -> None:
         adapter_path = ADAPTERS.get(self.adapter_name)
         if not adapter_path:
-            raise DeviceConnectionError("Используйте HTTP: старый TCP-протокол заменён HTTP API v1")
+            raise DeviceConnectionError("Неизвестный тип подключения: используйте HTTP или USB")
         try:
             adapter_class = import_class(adapter_path)
             self.adapter: AdapterInterface = adapter_class(host=self.host, port=self.port, *self.args, **self.kwargs)
         except (ImportError, ImportWarning) as e:
             logger.debug(f"[{self.__class__.__name__}._set_adapter] {e}")
-            raise DeviceConnectionError
+            raise DeviceConnectionError(f"Не удалось загрузить модуль подключения: {e}") from e

@@ -6,8 +6,8 @@ from pathlib import Path
 import pyqtgraph as pg
 from pyqtgraph.exporters import ImageExporter
 from PyQt5 import QtCore, QtGui, QtWidgets
-from serial.tools import list_ports
 
+from api.serial_adapter import list_serial_ports
 from api.thermostat import ThermostatConfig, ThermostatSession
 from store.state import setting_value
 
@@ -45,7 +45,7 @@ class PortScanThread(QtCore.QThread):
 
     def run(self):
         try:
-            self.ports.emit([(p.device, p.description) for p in list_ports.comports()])
+            self.ports.emit(list_serial_ports())
         except Exception as exc:
             self.error.emit(str(exc))
 

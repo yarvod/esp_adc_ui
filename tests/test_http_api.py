@@ -5,10 +5,12 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 from api import EspAdc
 from api import routes
-from api.exceptions import DeviceApiError, DownloadCancelled
+from api.exceptions import DeviceApiError, DeviceConnectionError, DownloadCancelled
 
 
 class DeviceHandler(BaseHTTPRequestHandler):
@@ -98,10 +100,17 @@ class DeviceHandler(BaseHTTPRequestHandler):
         self.close_connection = True
 
 
+class QuietServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        pass  # Clients of these tests leave in the middle of an answer.
+
+
 class HttpIntegrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), DeviceHandler)
+        cls.server = QuietServer(("127.0.0.1", 0), DeviceHandler)
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
 
@@ -206,6 +215,203 @@ class HttpIntegrationTests(unittest.TestCase):
                 device.download_file("last.txt", dest_path=target, on_progress=cancel, chunk_size=128)
             self.assertEqual(target.read_bytes(), b"existing recording")
             self.assertEqual(list(Path(directory).glob("*.part")), [])
+
+
+class KeepAliveHandler(BaseHTTPRequestHandler):
+    """New firmware: connections stay open, downloads accept an offset."""
+
+    protocol_version = "HTTP/1.1"
+    content = bytes(range(256)) * 40
+
+    def log_message(self, *args):
+        pass
+
+    def fault(self):
+        return self.server.faults.pop(0) if self.server.faults else ""
+
+    def handle_api(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.server.calls.append((self.command, self.path, self.client_address[1]))
+        fault = self.fault()
+        if fault == "drop":
+            self.close_connection = True
+            return
+        url = urlsplit(self.path)
+        if url.path.startswith(routes.FILES + "/"):
+            return self.send_file(fault, int(parse_qs(url.query).get("offset", ["0"])[0]))
+        result = b"{}" if not body else body
+        if fault == "html":
+            result = b"<html>" * 20000
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html" if fault == "html" else "application/json")
+        self.send_header("Content-Length", str(len(result) + (10 if fault == "truncate" else 0)))
+        self.end_headers()
+        self.wfile.write(result)
+        # As after a restart or a purge of idle connections: the client is not told.
+        self.close_connection = fault in ("close", "truncate")
+
+    do_GET = do_PUT = do_POST = do_DELETE = handle_api
+
+    def send_file(self, fault, offset):
+        if fault == "busy":
+            error = b'{"error":{"code":"conflict","message":"Too many active downloads"}}'
+            self.send_response(409)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(error)))
+            self.end_headers()
+            self.wfile.write(error)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("X-File-Size", str(len(self.content)))
+        if "old" not in self.path:
+            self.send_header("X-File-Offset", str(offset))
+        self.end_headers()
+        data = self.content[offset:]
+        if fault == "break":
+            data = data[:1500]
+        if fault == "extra":
+            data += b"extra"
+        for start in range(0, len(data), 1000):
+            chunk = data[start : start + 1000]
+            self.wfile.write(f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n")
+        if fault not in ("break", "end"):
+            self.wfile.write(b"0\r\n\r\n")
+        self.close_connection = True
+
+
+class KeepAliveTests(unittest.TestCase):
+    def setUp(self):
+        self.server = QuietServer(("127.0.0.1", 0), KeepAliveHandler)
+        self.server.calls, self.server.faults = [], []
+        thread = threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.device = EspAdc(host="127.0.0.1", port=self.server.server_port, timeout=2)
+        self.addCleanup(self.device.close)
+        self.device._set_adapter()
+        self.request = self.device.adapter.request
+        pause = patch("api.files.PAUSE", 0.01)
+        pause.start()
+        self.addCleanup(pause.stop)
+
+    def methods(self):
+        return [call[0] for call in self.server.calls]
+
+    def connections(self):
+        return [call[2] for call in self.server.calls]
+
+    def test_requests_use_one_connection_also_from_several_threads(self):
+        with ThreadPoolExecutor(4) as pool:
+            results = list(pool.map(lambda i: self.request("PUT", routes.CONFIG, {"i": i}), range(40)))
+        self.assertEqual(results, [{"i": i} for i in range(40)])
+        self.assertEqual(len(set(self.connections())), 1)
+
+    def test_stale_connection_is_replaced_once(self):
+        for method in ("GET", "PUT", "DELETE"):
+            with self.subTest(method=method):
+                self.server.calls.clear()
+                self.server.faults = ["close"]
+                self.request("GET", routes.STATUS)
+                self.request(method, routes.CONFIG)
+                self.assertEqual(len(set(self.connections())), 2)
+
+    def test_dropped_request_is_repeated_only_on_a_reused_connection(self):
+        self.server.faults = ["", "drop", "drop"]
+        self.request("GET", routes.STATUS)
+        with self.assertRaises(DeviceConnectionError):
+            self.request("GET", routes.STATUS)
+        self.assertEqual(len(self.server.calls), 3)
+        self.server.faults = ["drop"]
+        with self.assertRaises(DeviceConnectionError):
+            self.request("GET", routes.STATUS)
+        self.assertEqual(len(self.server.calls), 4)
+        self.assertEqual(self.request("GET", routes.STATUS), {})
+
+    def test_post_uses_a_new_connection_and_is_never_repeated(self):
+        self.request("GET", routes.STATUS)
+        self.server.faults = ["drop"]
+        with self.assertRaises(DeviceConnectionError):
+            self.request("POST", routes.START, {"filename": ""})
+        self.assertEqual(self.methods(), ["GET", "POST"])
+        self.assertEqual(len(set(self.connections())), 2)
+
+    def test_unread_or_incomplete_answers_do_not_affect_the_next_request(self):
+        self.server.faults = ["html", "", "truncate", ""]
+        with self.assertRaises(DeviceApiError):
+            self.request("GET", routes.STATUS)
+        self.assertEqual(self.request("PUT", routes.CONFIG, {"a": 1}), {"a": 1})
+        with self.assertRaises(DeviceConnectionError):
+            self.request("PUT", routes.CONFIG, {"a": 2})
+        self.assertEqual(self.request("PUT", routes.CONFIG, {"a": 3}), {"a": 3})
+
+    def test_unreachable_device(self):
+        with EspAdc(host="127.0.0.1", port=1, timeout=1) as device, self.assertRaisesRegex(
+            DeviceConnectionError, "Не удалось обратиться к ESP32"
+        ):
+            device.get_status()
+        for host in ("ftp://1.2.3.4", "http://1.2.3.4/api", "http://user:pass@1.2.3.4", "1.2.3.4:99999", "a b"):
+            with self.subTest(host=host), self.assertRaises((DeviceConnectionError, ValueError)):
+                EspAdc(host=host).get_status()
+
+    def download(self, name):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "saved"
+            progress = []
+            try:
+                self.device.download_file(name, lambda *args: progress.append(args), dest_path=target)
+            finally:
+                self.assertEqual([path.name for path in Path(directory).iterdir() if path != target], [])
+            self.assertEqual(progress, sorted(progress))
+            self.assertEqual(progress[-1], (len(KeepAliveHandler.content),) * 2)
+            return target.read_bytes()
+
+    def test_download_continues_from_the_break(self):
+        self.server.faults = ["break", "drop", "busy", "break", ""]
+        self.assertEqual(self.download("a.txt"), KeepAliveHandler.content)
+        paths = [call[1].rpartition("/")[2] for call in self.server.calls]
+        self.assertEqual(paths[0], "a.txt")
+        self.assertRegex(paths[1], r"^a\.txt\?offset=\d+$")
+        self.assertEqual(paths[1], paths[2])
+        self.assertEqual(paths[2], paths[3])
+        self.assertNotEqual(paths[3], paths[4])
+
+    def test_download_gives_up_after_several_attempts(self):
+        self.server.faults = ["break"] + ["drop"] * 10
+        with self.assertRaises(DeviceConnectionError):
+            self.download("a.txt")
+        self.assertEqual(len(self.server.calls), 5)
+
+    def test_download_from_old_firmware_is_not_continued(self):
+        self.server.faults = ["break"]
+        with self.assertRaisesRegex(DeviceApiError, "не полностью"):
+            self.download("old.txt")
+        self.assertEqual(len(self.server.calls), 1)
+
+    def test_lost_end_of_a_complete_download_is_harmless(self):
+        for name in ("a.txt", "old.txt"):
+            with self.subTest(name=name):
+                self.server.calls.clear()
+                self.server.faults = ["end"]
+                self.assertEqual(self.download(name), KeepAliveHandler.content)
+                self.assertEqual(len(self.server.calls), 1)
+
+    def test_download_longer_than_announced_is_rejected(self):
+        self.server.faults = ["extra"]
+        with self.assertRaisesRegex(DeviceApiError, "не совпадает"):
+            self.download("a.txt")
+
+    def test_download_does_not_occupy_the_connection_for_requests(self):
+        def poll(downloaded, total):
+            self.request("GET", routes.ADC)
+
+        with tempfile.TemporaryDirectory() as directory:
+            self.device.download_file("a.txt", poll, dest_path=Path(directory) / "saved")
+        polls = {connection for method, path, connection in self.server.calls if path == routes.ADC}
+        self.assertEqual(len(polls), 1)
 
 
 if __name__ == "__main__":

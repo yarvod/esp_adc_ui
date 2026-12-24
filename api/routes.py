@@ -1,4 +1,4 @@
-"""Versioned HTTP contract shared by the desktop client and scripts."""
+"""Versioned API paths, the same over HTTP and USB."""
 
 PREFIX = "/api/v1"
 STATUS = f"{PREFIX}/status"
