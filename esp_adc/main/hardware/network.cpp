@@ -31,7 +31,7 @@ static esp_netif_t *sta_netif = nullptr;
 
 enum class Signal : uint8_t { Started, Associated, Disconnected, GotIp, LostIp };
 static QueueHandle_t signals = nullptr;
-static std::atomic<bool> sta_online{false}, ap_active{false};
+static std::atomic<bool> sta_online{false}, ap_active{false}, restarting{false};
 static std::atomic<uint32_t> disconnects{0};
 static std::atomic<int> last_reason{0};
 
@@ -173,7 +173,7 @@ static unsigned access_point_clients() {
 static void supervise(void *context) {
     auto &policy = *static_cast<Policy *>(context);
     bool stable = false;
-    while (true) {
+    while (!restarting) {
         Signal signal;
         if (xQueueReceive(signals, &signal, pdMS_TO_TICKS(200)) == pdTRUE) {
             const uint32_t now = now_ms();
@@ -219,6 +219,7 @@ static void supervise(void *context) {
             case Policy::Action::None: break;
         }
     }
+    vTaskDelete(nullptr);
 }
 static std::string interface_ip(esp_netif_t *interface) {
     esp_netif_ip_info_t info{};
@@ -327,6 +328,8 @@ daq::SystemInfo system_info() {
     return result;
 }
 static void restart_task(void *) {
+    // esp_restart() stops the radio first. The supervisor would take that for a lost router and reconnect.
+    restarting = true;
     vTaskDelay(pdMS_TO_TICKS(1000));
     esp_restart();
 }
